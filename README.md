@@ -340,3 +340,101 @@ Tune the limits with `RAM_LIMIT_MB`, `CPU_LIMIT`, `DISK_LIMIT_MB` if auto-detect
 `fsd.py` runs inside `keep_alive.py` as one idle thread (no extra process), listens on `127.0.0.1:8765` and is published to your tailnet only
 (`tailscale serve`, via `TAILSCALE_PORTS`). No password - the tailnet is the boundary. Whole machine by default (`FS_ROOT=/`); `FS_ROOT` confines it,
 `FS_ENABLED=0` turns it off, `FS_PORT` changes the port. The tgstorage website discovers this machine automatically (it shows up as `hermes`).
+
+## Every internal port through the ONE public port (`/<port>/`) + password
+Koyeb/Render expose only one public port. Everything else that listens inside the container (PicoClaw UI, `hdash`
+dashboards 8100-8199, your own apps, ...) is now reachable through it:
+
+```
+https://<your-domain>/<port>/<path>   ->   http://127.0.0.1:<port>/<path>
+```
+* **Dashboard (`/memory`)** has an **Internal ports** card: every listening port with a link. It is a live scan, so a
+  port that starts listening later appears by itself (and disappears when it stops) - nothing to register.
+  `/api/ports` returns the same list as JSON.
+* **Password = the one you already use**: the password part of `UI_BASIC_AUTH` (`user:password`). No new variable,
+  nothing hard-coded. **If `UI_BASIC_AUTH` is not set the `/<port>/` routes are OFF** (they never run open).
+  Browsers get a login form (`/_login`, cookie valid 12 h, `/_logout` to leave); scripts can send HTTP Basic instead.
+* **Brute force**: 3 wrong passwords from one IP -> that IP is blocked for **3 hours** (then it is unblocked
+  automatically). One counter for ALL entry points (login form, `/<port>/`, `/picoclaw`), kept in `GUARD_FILE`
+  so a restart does not reset it.
+* **Real visitor IP**: behind Koyeb/Render/Cloudflare the socket address is the proxy, so the IP is taken from the
+  RIGHT side of `X-Forwarded-For` (`GUARD_TRUST_PROXY=1`, the number of proxies in front of you; `0` = none).
+  If every visitor shows the same IP in the block list, raise it (Cloudflare + Koyeb = `2`).
+* HTTP, streaming downloads and WebSocket all work. Redirects, cookie paths and root-absolute links in HTML are
+  rewritten to stay under `/<port>/`; links built by JavaScript are not (apps that support a base path / the
+  `X-Forwarded-Prefix` header work best).
+
+| Variable | Default | Notes |
+|---|---|---|
+| `UI_BASIC_AUTH` | - | `user:password`; its password protects everything above |
+| `GUARD_MAX_FAIL` | `3` | wrong passwords before the block |
+| `GUARD_BLOCK_HOURS` | `3` | block length |
+| `GUARD_TRUST_PROXY` | `1` | proxies in front of the app (see above) |
+| `GUARD_SESSION_HOURS` | `12` | login cookie lifetime |
+| `GUARD_FILE` | `/tmp/webguard.json` | block list (put it on `~/.picow_clow/` to keep it across redeploys) |
+| `PROXY_EXCLUDE_PORTS` | - | extra ports that must never be proxied (the public port and 1055 are always excluded) |
+
+## Terminal (opened from the tgstorage "Machines" page)
+`fsd.py` (the file agent, tailnet-only) now also serves a **full PTY shell** (`termd.py`): `/fs/term/open|poll|write|resize|close`.
+You do not open it from here - open **tgstorage -> Machines -> pick this machine -> 💻 Terminal**. tgstorage adds the website
+login, the password and the same 3-strikes / 3-hour IP block, and sends you a Telegram message whenever a shell is opened.
+`fsd.py` itself has no password (same trust model as sshd): never publish its port to the internet, only to the tailnet
+(`start.sh` already does that). Env: `TERM_ENABLED=0` switches the terminal off on this machine, `TERM_IDLE_SECS` (1800),
+`TERM_MAX_SESSIONS` (3), `TERM_SHELL`, `TERM_CWD`.
+
+To get the terminal on another machine/repo copy **`fsd.py` + `termd.py`** next to each other (and `COPY termd.py` in its Dockerfile).
+
+Tests: `python3 -m unittest -v tests.test_webguard tests.test_portproxy`
+
+## Everything you change survives a restart (`persist.py`)
+Koyeb/Render start a **fresh container from the image** on every restart/redeploy. Until now only `~/.picoclaw`, `~/.picow_clow`,
+pip packages and packages installed through the apt/npm wrappers were kept. Now **every file/folder/symlink you create or change
+anywhere** - with the terminal (Machines -> Terminal), the file manager, `unzip`, `git clone`, `curl | sh`, `npm i`, `go install`,
+`cargo`, a program copied to `/usr/local/bin`, a new top-level folder like `/myproject` - comes back after a restart.
+
+How: every file whose inode-change time is newer than this boot (`/tmp/persist.boot`, so files that keep an old date, e.g. from a
+zip, are found too) is packed into **one** archive `~/.picow_clow/archives/system.tar.gz`. The normal Drive sync uploads it, the restore
+unpacks it (one big file instead of thousands of small ones - Drive does ~1 small file/s). It is saved every `BACKUP_INTERVAL` (5 min),
+**and ~20 s after you close a terminal or change a file in the file manager** (the same trigger file as the dashboard's "Backup now"),
+and once more at shutdown (15 s budget).
+
+* **apt**: packages you install (any way: `apt`, `apt-get`, `dpkg`...) are found by comparing with `/etc/image-apt-manual` (the image's own list,
+  made at build time) and re-installed on boot from `~/.picow_clow/installed/apt.list`. `apt remove` is honoured.
+* **pip** goes to the persistent `pyuser` (as before) - now also inside terminal shells (`/etc/profile.d/00-hermes.sh` sets `PIP_USER`,
+  `PYTHONUSERBASE`, PATH; the shell is started by a process that began before start.sh's own exports).
+* **Not captured, on purpose** (they belong to the image; an old copy must never overwrite a newer image): `/app` (code comes from
+  GitHub - change it in the repo), `/usr` except `/usr/local`, `/bin /sbin /lib*`, `/etc`, `/var` except `/var/www /var/opt /var/local`,
+  `/proc /sys /dev /run /tmp`, caches (`.cache`, `__pycache__`, `~/.npm/_cacache`), `~/.config/rclone`, `/usr/local/bin/{picoclaw,tailscale,tailscaled}`.
+  Need one of them? `PERSIST_PATHS="/etc/nginx /app/data"`.
+* **Deleted files stay deleted**; the archive is rebuilt from the current state. Files on a separate volume/mount are skipped (a volume persists by itself).
+* **Safety**: if the restore did not finish, or the archive cannot be read, nothing is uploaded that run (the good copy on Drive is never overwritten).
+  Restoring never writes into the excluded places above, even if an old archive contains them.
+* **Size**: `PERSIST_MAX_MB` (default 1500). Above it new changes are NOT saved (previous archive stays) and you get a Telegram message.
+  `persist status` (terminal) lists the biggest changed folders; put them in `PERSIST_EXCLUDE="/root/downloads /srv/cache"`. `PERSIST_ENABLED=0` switches it all off.
+* Changes made within the last ~20 s before a hard kill can still be lost; for anything precious press "Backup now" on `/memory` or just close the terminal.
+
+`persist status` | `persist pack` are available inside the terminal as `python3 /app/persist.py status`.
+Tests: `python3 -m unittest tests.test_persist`
+
+## WhatsApp (native, in-process)
+The official release binaries of PicoClaw do **not** include WhatsApp native; per the official docs
+(`docs/guides/chat-apps.md`) it must be built with `-tags whatsapp_native`. The `Dockerfile` now always builds PicoClaw from source with
+`goolm,stdjson,whatsapp_native` (whatsmeow, pure Go, no CGO) and **checks that whatsmeow is really inside the binary**.
+`cat /etc/picoclaw-version` shows `v0.3.1+summaryfix+whatsapp`. If the source build fails (low build RAM, network) the image falls back to the
+plain release binary - Telegram keeps working, WhatsApp stays off and the startup log says why. Build args: `PICOCLAW_WHATSAPP=off`,
+`PICOCLAW_PATCH=off`, `PICOCLAW_BUILD=off` (use the release binary only). A bigger binary and ~+100 MB build RAM are the price.
+
+Enable (env vars):
+
+| Variable | Notes |
+|---|---|
+| `WHATSAPP_ENABLED=1` | turns the channel on |
+| `WHATSAPP_ALLOW_FROM` | **required**, comma separated sender ids (e.g. `919876543210`). PicoClaw treats an empty list as "everybody", and this agent can run commands, so with an empty list WhatsApp stays OFF |
+| `WHATSAPP_SESSION_PATH` | optional; default `~/.picoclaw/workspace/whatsapp/` (synced to Drive, so you pair only once) |
+
+Pairing: after the deploy open the logs (Koyeb -> Logs); PicoClaw prints a QR code once. On the phone: WhatsApp -> Linked devices -> Link a device ->
+scan. The session is saved in `workspace/whatsapp/store.db`, so restarts do not ask again. If your messages are ignored, WhatsApp may identify you
+by a `...@lid` id instead of your number: look for `sender_id` in the log line and put that value in `WHATSAPP_ALLOW_FROM`.
+Note: in PicoClaw v0.3.1 the channel type for native mode is `whatsapp_native` (the docs example with type `whatsapp` means the external bridge);
+`setup_picoclaw.py` writes the right one.
+Tests: `python3 -m unittest tests.test_whatsapp_setup`

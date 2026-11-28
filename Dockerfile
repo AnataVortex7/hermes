@@ -1,24 +1,39 @@
 FROM docker.io/tailscale/tailscale:stable AS tailscale
 
-# PicoClaw built from source WITH our summarisation fix (patches/picoclaw-summary-fix.patch).
+# PicoClaw built from source with:
+#   * WhatsApp NATIVE support (-tags whatsapp_native, whatsmeow in-process, pure Go - no CGO needed). The official release
+#     binaries do NOT contain it (docs/guides/chat-apps.md: "build with -tags whatsapp_native").
+#   * our summarisation fix (patches/picoclaw-summary-fix.patch) while PICOCLAW_PATCH=on.
 # Best effort: if cloning / patching / building fails (network, low build RAM) /out stays empty and the final image
-# simply keeps the unpatched release binary installed below.
+# simply keeps the plain release binary installed below (works for Telegram, but has NO WhatsApp - the startup log says so).
 FROM docker.io/library/golang:1.25-bookworm AS picobuild
 ARG PICOCLAW_VERSION=v0.3.1
 ARG PICOCLAW_PATCH=on
+ARG PICOCLAW_WHATSAPP=on
+ARG PICOCLAW_BUILD=on
 COPY patches/ /patches/
 ENV CGO_ENABLED=0 GOMEMLIMIT=1200MiB
 RUN mkdir -p /out; \
-    if [ "$PICOCLAW_PATCH" = "on" ]; then \
+    if [ "$PICOCLAW_BUILD" = "on" ]; then \
       ( set -e; \
+        TAGS="goolm,stdjson"; SUFFIX=""; \
+        [ "$PICOCLAW_WHATSAPP" = "on" ] && TAGS="$TAGS,whatsapp_native" && SUFFIX="+whatsapp"; \
         git clone --depth 1 --branch "$PICOCLAW_VERSION" https://github.com/sipeed/picoclaw.git /src; \
         cd /src; \
-        git apply --check /patches/picoclaw-summary-fix.patch; \
-        git apply /patches/picoclaw-summary-fix.patch; \
-        go build -p 1 -tags goolm,stdjson -ldflags "-s -w" -o /out/picoclaw ./cmd/picoclaw; \
-        /out/picoclaw --help >/dev/null 2>&1 || true \
-      ) || { echo "### PATCHED PICOCLAW BUILD FAILED - using the unpatched release binary"; rm -f /out/picoclaw; }; \
-    else echo "PICOCLAW_PATCH=$PICOCLAW_PATCH - skipping patched build"; fi
+        if [ "$PICOCLAW_PATCH" = "on" ]; then \
+          git apply --check /patches/picoclaw-summary-fix.patch; \
+          git apply /patches/picoclaw-summary-fix.patch; \
+          SUFFIX="+summaryfix$SUFFIX"; \
+        fi; \
+        echo ">> building picoclaw $PICOCLAW_VERSION with tags: $TAGS"; \
+        go build -p 1 -tags "$TAGS" -ldflags "-s -w" -o /out/picoclaw ./cmd/picoclaw; \
+        /out/picoclaw --help >/dev/null 2>&1 || true; \
+        if [ "$PICOCLAW_WHATSAPP" = "on" ]; then \
+          go version -m /out/picoclaw | grep -q 'go.mau.fi/whatsmeow' || { echo "whatsmeow is NOT in the binary"; exit 1; }; \
+        fi; \
+        echo "$SUFFIX" > /out/suffix \
+      ) || { echo "### PICOCLAW SOURCE BUILD FAILED - using the plain release binary (no WhatsApp native)"; rm -f /out/picoclaw /out/suffix; }; \
+    else echo "PICOCLAW_BUILD=$PICOCLAW_BUILD - skipping the source build"; fi
 
 FROM python:3.10-slim
 
@@ -45,13 +60,13 @@ RUN set -e; \
     rm -rf /tmp/pc; echo "$PICOCLAW_VERSION" > /etc/picoclaw-version; \
     picoclaw --help >/dev/null 2>&1 || true
 
-# Swap in the patched binary when the picobuild stage produced one.
+# Swap in the source-built binary when the picobuild stage produced one.
 COPY --from=picobuild /out/ /tmp/picoclaw-patched/
 RUN if [ -x /tmp/picoclaw-patched/picoclaw ]; then \
       install -m 0755 /tmp/picoclaw-patched/picoclaw /usr/local/bin/picoclaw; \
-      echo "${PICOCLAW_VERSION}+summaryfix" > /etc/picoclaw-version; \
-      echo "Using PATCHED PicoClaw ${PICOCLAW_VERSION}+summaryfix"; \
-    else echo "Using unpatched PicoClaw ${PICOCLAW_VERSION}"; fi; \
+      echo "${PICOCLAW_VERSION}$(cat /tmp/picoclaw-patched/suffix 2>/dev/null)" > /etc/picoclaw-version; \
+      echo "Using SOURCE-BUILT PicoClaw $(cat /etc/picoclaw-version)"; \
+    else echo "Using plain release PicoClaw ${PICOCLAW_VERSION} (no WhatsApp native, no summary fix)"; fi; \
     rm -rf /tmp/picoclaw-patched
 
 # Playwright + Chromium, baked into the image (so it survives restarts).
@@ -61,6 +76,10 @@ RUN pip install --no-cache-dir requests beautifulsoup4 playwright && \
     playwright install --with-deps chromium && \
     rm -rf /var/lib/apt/lists/* /root/.cache/pip
 
+# Baseline of the apt packages that belong to the IMAGE. persist.py compares against it, so every package you install
+# later (by any means: apt, apt-get, dpkg ...) is remembered and re-installed after a restart.
+RUN apt-mark showmanual | sort > /etc/image-apt-manual
+
 # Tailscale (official static binaries, run in userspace mode - no TUN device needed)
 COPY --from=tailscale /usr/local/bin/tailscaled /usr/local/bin/tailscaled
 COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscale
@@ -69,6 +88,10 @@ WORKDIR /app
 
 COPY keep_alive.py /app/keep_alive.py
 COPY fsd.py /app/fsd.py
+COPY termd.py /app/termd.py
+COPY persist.py /app/persist.py
+COPY webguard.py /app/webguard.py
+COPY portproxy.py /app/portproxy.py
 COPY sysstats.py /app/sysstats.py
 COPY restore_progress.py /app/restore_progress.py
 COPY backup_status.py /app/backup_status.py

@@ -131,6 +131,35 @@ def write_permission_notes(workspace: Path) -> None:
     user_md.write_text(new_text, encoding="utf-8")
 
 
+def whatsapp_channel():
+    """Optional WhatsApp NATIVE channel (whatsmeow, linked-device QR login). Returns (channel_dict | None, warning | None).
+
+    Needs a PicoClaw built with `-tags whatsapp_native` (the Dockerfile does that; /etc/picoclaw-version then contains
+    "+whatsapp"). The channel type in v0.3.1 is "whatsapp_native" (type "whatsapp" would mean the external bridge).
+    WHATSAPP_ALLOW_FROM is REQUIRED: PicoClaw treats an empty allow list as "everybody", and this agent can run commands.
+    """
+    if os.environ.get("WHATSAPP_ENABLED", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return None, None
+    try:
+        ver = open("/etc/picoclaw-version", encoding="utf-8").read().strip()
+    except OSError:
+        ver = ""
+    if ver and "whatsapp" not in ver and os.environ.get("WHATSAPP_FORCE", "") != "1":
+        return None, (f"WHATSAPP_ENABLED is set but this PicoClaw build ({ver}) has no WhatsApp native support "
+                      "(the source build with -tags whatsapp_native failed). WhatsApp stays OFF - check the image build log.")
+    allow = [u.strip() for u in os.environ.get("WHATSAPP_ALLOW_FROM", "").split(",") if u.strip()]
+    if not allow:
+        return None, ("WHATSAPP_ENABLED is set but WHATSAPP_ALLOW_FROM is empty. An empty list would let ANYONE who messages "
+                      "this WhatsApp number run commands, so WhatsApp stays OFF. Set WHATSAPP_ALLOW_FROM=<number or id>[,..].")
+    return {
+        "enabled": True,
+        "type": "whatsapp_native",
+        "use_native": True,
+        "session_store_path": os.environ.get("WHATSAPP_SESSION_PATH", "").strip(),   # empty = <workspace>/whatsapp (synced to Drive)
+        "allow_from": allow,
+    }, None
+
+
 def require_env(name: str) -> str:
     val = os.environ.get(name, "").strip()
     if not val:
@@ -318,6 +347,23 @@ def main() -> None:
         if x.strip()
     ]
 
+    channels = {
+        "telegram": {
+            "enabled": True,
+            "token": tg_token,
+            "allow_from": allow_from,
+            "streaming": {
+                "enabled": True,
+            },
+        }
+    }
+    wa, wa_warning = whatsapp_channel()
+    if wa:
+        channels["whatsapp"] = wa
+        print(f"WhatsApp native channel enabled (allow_from: {', '.join(wa['allow_from'])}).")
+    elif wa_warning:
+        print(f"WARNING: {wa_warning}", file=sys.stderr)
+
     cfg = {
         "agents": {
             "defaults": {
@@ -337,16 +383,7 @@ def main() -> None:
             }
         },
         "model_list": [model_entry],
-        "channels": {
-            "telegram": {
-                "enabled": True,
-                "token": tg_token,
-                "allow_from": allow_from,
-                "streaming": {
-                    "enabled": True,
-                },
-            }
-        },
+        "channels": channels,
         "tools": {
             # path allow-lists (only relevant if restrict_to_workspace is ever turned on)
             "allow_read_paths": ["/"],

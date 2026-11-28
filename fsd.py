@@ -14,12 +14,34 @@ Everything is streamed in 256 KB chunks, so RAM stays flat for any file size.
   PUT  /fs/write?path=/x.bin[&overwrite=1]   upload / save (body = raw bytes, Content-Length required)
   POST /fs/op  {"op": "mkdir"|"delete"|"rename"|"move"|"copy", ...}   (needs header X-Requested-With: fsd)
 
+  Terminal (termd.py; full PTY shell, polled - no WebSocket):
+  POST /fs/term/open    {rows, cols, who}        -> {ok, id}
+  GET  /fs/term/poll?id=..&since=N[&wait=20]     -> {ok, data(base64), next, alive}   (long-poll)
+  POST /fs/term/write   {id, data(base64)}
+  POST /fs/term/resize  {id, rows, cols}
+  POST /fs/term/close   {id}
+
 Env: FS_ENABLED (1), FS_PORT (8765), FS_ROOT (/ = whole machine; set e.g. /root to confine it).
 """
-import os, re, json, stat, shutil, socket, ipaddress, mimetypes, threading, time, errno, fnmatch
+import os, re, json, stat, shutil, socket, ipaddress, mimetypes, threading, time, errno, fnmatch, base64
 from collections import deque
 from urllib.parse import urlsplit, parse_qs, quote
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+def _backup_soon():
+    """file changes made here should reach the Drive backup soon (see termd.request_backup)."""
+    try:
+        if termd is not None:
+            termd.request_backup()
+    except Exception:
+        pass
+
+
+try:                                    # optional: full terminal (termd.py next to this file); the file API works without it
+    import termd
+except Exception as _e:                 # noqa: BLE001
+    termd = None
+    print(f"fsd: terminal not available ({_e})", flush=True)
 
 PORT = int(os.environ.get("FS_PORT", "8765") or 8765)
 ROOT = os.path.realpath(os.environ.get("FS_ROOT", "/") or "/")
@@ -368,7 +390,7 @@ class H(BaseHTTPRequestHandler):
             route = u.path[4:]
             if method == "GET" and route == "ping":
                 free, total = disk()
-                return self._json({"ok": True, "host": socket.gethostname(), "root": ROOT, "free": free, "total": total, "places": places()})
+                return self._json({"ok": True, "host": socket.gethostname(), "root": ROOT, "free": free, "total": total, "places": places(), "term": bool(termd and termd.ENABLED)})
             if method == "GET" and route == "list":
                 return self._json(do_list(q.get("path")))
             if method == "GET" and route == "counts":
@@ -378,8 +400,10 @@ class H(BaseHTTPRequestHandler):
             if method == "GET" and route == "read":
                 return self._read(q)
             if method == "PUT" and route == "write":
+                _backup_soon()
                 return self._write(q)
             if method == "POST" and route == "op":
+                _backup_soon()
                 n = int(self.headers.get("Content-Length") or 0)
                 if n > 4 << 20:
                     raise FsErr(413, "too large")
@@ -388,6 +412,8 @@ class H(BaseHTTPRequestHandler):
                 except ValueError:
                     raise FsErr(400, "bad json")
                 return self._json(do_op(body))
+            if route.startswith("term/"):
+                return self._term(method, route[5:], q)
             raise FsErr(404, "not found")
         except FsErr as e:
             self._err(e)
@@ -397,6 +423,47 @@ class H(BaseHTTPRequestHandler):
             self._err(FsErr(400, "bad number in query"))
         except Exception as e:  # never let one request kill the thread silently
             self._err(FsErr(500, f"{type(e).__name__}: {e}"[:200]))
+
+
+    # ---- terminal ----
+    def _json_body(self, limit=2 << 20):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > limit:
+            raise FsErr(413, "too large")
+        try:
+            return json.loads(self.rfile.read(n) or b"{}")
+        except ValueError:
+            raise FsErr(400, "bad json")
+
+    def _term(self, method, op, q):
+        if termd is None:
+            raise FsErr(501, "terminal module (termd.py) is not installed on this machine")
+        try:
+            if method == "GET" and op == "poll":
+                r = termd.poll(q.get("id"), int(q.get("since") or 0), float(q.get("wait") or 20))
+                return self._json({"ok": True, "data": base64.b64encode(r["data"]).decode(), "next": r["next"], "alive": r["alive"]})
+            if method != "POST":
+                raise FsErr(404, "not found")
+            b = self._json_body()
+            if op == "open":
+                sid = termd.open_session(b.get("rows") or 24, b.get("cols") or 80, b.get("who") or "?")
+                return self._json({"ok": True, "id": sid})
+            if op == "write":
+                try:
+                    data = base64.b64decode(b.get("data") or "", validate=True)
+                except Exception:
+                    raise FsErr(400, "bad base64")
+                termd.write(b.get("id"), data)
+                return self._json({"ok": True})
+            if op == "resize":
+                termd.resize(b.get("id"), b.get("rows") or 24, b.get("cols") or 80)
+                return self._json({"ok": True})
+            if op == "close":
+                termd.close(b.get("id"))
+                return self._json({"ok": True})
+        except termd.TermErr as e:
+            raise FsErr(e.code, e.msg)
+        raise FsErr(404, "not found")
 
     do_GET = lambda self: self._dispatch("GET")
     do_PUT = lambda self: self._dispatch("PUT")

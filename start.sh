@@ -10,6 +10,9 @@ exec > >(tee -a /tmp/server.log) 2>&1
 echo "=== [PicoW Clow Koyeb Instant Startup & Background Sync] ==="
 
 rm -f /tmp/shutting_down /tmp/restore_progress.json /tmp/restore.log /tmp/setup_picoclaw.log /tmp/picoclaw.log /tmp/stream_proxy.log /tmp/backup_now /tmp/backup_status.json
+# Boot stamp for persist.py: every file created/changed after this moment is saved to Drive and restored after a restart.
+# (kept if it already exists, so a supervisor re-running this script in the same container does not forget earlier changes)
+[ -f /tmp/persist.boot ] || : > /tmp/persist.boot
 
 # 1. START KEEP-ALIVE SERVER INSTANTLY
 if [ -f /app/keep_alive.py ]; then
@@ -119,6 +122,17 @@ export PIP_USER=1
 export PIP_BREAK_SYSTEM_PACKAGES=1
 export PATH="$PYTHONUSERBASE/bin:$PATH"
 mkdir -p "$PYTHONUSERBASE"
+
+# Terminal shells (Machines -> Terminal, started by fsd.py inside keep_alive.py, which was launched BEFORE the exports
+# above) get the same environment: pip installs go to the persistent pyuser, apt/pip/npm go through the recording wrappers
+# in /app/bin. /etc/profile resets PATH for login shells, so this has to be a profile.d script.
+cat > /etc/profile.d/00-hermes.sh <<EOF_PROFILE 2>/dev/null || true
+export PYTHONUSERBASE="$PYTHONUSERBASE"
+export PIP_USER=1
+export PIP_BREAK_SYSTEM_PACKAGES=1
+export PLAYWRIGHT_BROWSERS_PATH="\${PLAYWRIGHT_BROWSERS_PATH:-/opt/pw}"
+export PATH="/app/bin:$PYTHONUSERBASE/bin:\$PATH"
+EOF_PROFILE
 
 # 2. Setup Rclone configuration
 mkdir -p ~/.config/rclone
@@ -305,13 +319,35 @@ fi
 [ "$RESTORE_OK" = "1" ] && unpack_pyuser
 mkdir -p "$PYTHONUSERBASE"
 
+# 3a. Put back everything you created/changed with the terminal or the file manager (persist.py, one archive).
+# PERSIST_SAFE=1 only when this worked: if the archive is unreadable the Drive copy is left alone (never overwritten).
+PERSIST_SAFE=0
+if [ "${PERSIST_ENABLED:-1}" != "0" ] && [ "$RESTORE_OK" = "1" ]; then
+  progress_stage unpacking "Restoring your saved files and folders..."
+  if python3 /app/persist.py unpack; then
+    PERSIST_SAFE=1
+  else
+    notify "⚠️ तुझ्या saved files चा archive (system.tar.gz) वाचता आला नाही. Drive वरची जुनी copy सुरक्षित ठेवण्यासाठी या run मध्ये ती overwrite होणार नाही."
+  fi
+fi
+
 # 3b. Replay packages installed earlier via the bin/ wrappers (apt/pip/npm)
 INST=~/.picow_clow/installed
 { [ -s "$INST/apt.list" ] || [ -s "$INST/pip.list" ] || [ -s "$INST/npm.list" ]; } && progress_stage packages "Re-installing saved packages..."
+APT_REPLAY_OK=0
 if [ -s "$INST/apt.list" ]; then
   echo ">> Re-installing apt packages: $(tr '\n' ' ' < $INST/apt.list)"
-  apt-get update -qq && apt-get install -y --no-install-recommends $(cat "$INST/apt.list") || echo ">> apt replay failed"
+  # real apt-get (not the recording wrapper); keep config files that persist.py just restored
+  if /usr/bin/apt-get update -qq && DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get install -y --no-install-recommends \
+       -o Dpkg::Options::=--force-confold $(cat "$INST/apt.list"); then
+    APT_REPLAY_OK=1
+  else
+    echo ">> apt replay failed"
+  fi
+else
+  APT_REPLAY_OK=1
 fi
+export APT_REPLAY_OK
 [ -s "$INST/pip.list" ] && { echo ">> Re-installing pip packages..."; pip install $(cat "$INST/pip.list") || echo ">> pip replay failed"; }
 [ -s "$INST/npm.list" ] && command -v npm >/dev/null && { echo ">> Re-installing npm globals..."; npm install -g $(cat "$INST/npm.list") || echo ">> npm replay failed"; }
 
@@ -332,6 +368,11 @@ sync_to_cloud() {  # sync_to_cloud <full|quick>
     t0=$(date +%s)
     bstatus start "${1:-full}"
     pack_pyuser "${1:-full}" && px=(--exclude "pyuser/**")
+    # everything else you changed (files, folders, manual installs) -> archives/system.tar.gz, uploaded by the sync below
+    if [ "${PERSIST_ENABLED:-1}" != "0" ]; then
+      python3 /app/persist.py aptsync || true
+      [ "$PERSIST_SAFE" = "1" ] && { python3 /app/persist.py pack "${1:-full}" || true; }
+    fi
     rclone mkdir "$REMOTE_BACKUP" 2>/dev/null || true
     # stderr goes to a file first so the exit code is not lost (it used to be swallowed by `|| true`), then to the log
     rclone_sync sync ~/.picow_clow/ "$REMOTE_BACKUP" --drive-chunk-size 8M --fast-list --exclude "picoclaw/**" "${px[@]}" 2>"$e1" || rc1=$?
@@ -386,7 +427,7 @@ trap cleanup SIGTERM SIGINT EXIT
 # 6. Start PicoClaw gateway (Telegram long-polling, no inbound port needed)
 if command -v picoclaw >/dev/null 2>&1 && run_logged /tmp/setup_picoclaw.log python3 /app/setup_picoclaw.py; then
   echo ">> Starting PicoClaw gateway (Telegram)..."
-  echo ">> PicoClaw build: $(cat /etc/picoclaw-version 2>/dev/null || echo unknown)  (\"+summaryfix\" = summary patch active)"
+  echo ">> PicoClaw build: $(cat /etc/picoclaw-version 2>/dev/null || echo unknown)  (\"+summaryfix\" = summary patch, \"+whatsapp\" = WhatsApp native support)"
   : > /tmp/picoclaw.log
   tail -n +1 -f /tmp/picoclaw.log &
   TAIL_PID=$!

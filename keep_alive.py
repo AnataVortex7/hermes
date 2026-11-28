@@ -1,3 +1,4 @@
+import html
 import http.server
 import base64
 import json
@@ -7,11 +8,18 @@ import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from sysstats import Stats
 import restore_progress
 import backup_status
+import portproxy
+import webguard
+
+# One password + one brute-force limiter for the whole public port (see webguard.py).
+GUARD = webguard.Guard(auth_fn=lambda: UI_BASIC_AUTH)     # UI_BASIC_AUTH is defined below; read at call time
+PUBLIC_PORT = int(os.environ.get("PORT", 10000))
 
 # ── Accurate container stats (cgroup based, see sysstats.py) ──
 STATS = Stats()
@@ -284,6 +292,16 @@ footer { text-align: center; margin-top: 24px; color: #64748b; font-size: 12px; 
       <div class="subtext" id="bk-msg"></div>
     </div>
   </div>
+  <div class="table-card" id="ports-card" style="margin-bottom:16px;">
+    <h2>Internal ports <span id="ports-n" style="font-weight:400;color:#64748b"></span></h2>
+    <div class="subtext" id="ports-msg" style="margin-bottom:10px">Loading...</div>
+    <table>
+      <thead><tr><th>Port</th><th>What</th><th>Open</th></tr></thead>
+      <tbody id="ports-table"></tbody>
+    </table>
+    <div class="subtext" style="margin-top:10px">Every port this server listens on, opened through this one public address as
+      <code>/&lt;port&gt;/</code>. New ports appear here by themselves. <a class="dash-link" href="/_logout">Log out</a></div>
+  </div>
   <div class="table-card">
     <h2>Container uptime &amp; top processes</h2>
     <div style="margin-bottom:16px;font-size:14px;color:#94a3b8;">Container uptime: <strong id="uptime" style="color:#f8fafc;">...</strong></div>
@@ -467,8 +485,35 @@ function updateStats() {
     document.title = (alerts.length ? '\u26a0 ' : '') + 'Hermes Live Stats';
   }).catch(function(err) { console.error('Stats fetch error:', err); });
 }
+var _portsTick = 0;
+function updatePorts() {
+  return fetch('/api/ports', {cache: 'no-store', credentials: 'same-origin'}).then(function(r) {
+    if (r.status === 401 || r.status === 429) { return r.status; }
+    if (r.status === 503) { return 503; }
+    return r.json();
+  }).then(function(d) {
+    var tb = $('ports-table'), msg = $('ports-msg');
+    if (d === 401) { tb.innerHTML = ''; $('ports-n').textContent = '';
+      msg.innerHTML = '&#128274; <a class="dash-link" style="margin:0" href="/_login?next=/memory">Log in</a> to see and open the internal ports.'; return; }
+    if (d === 429) { tb.innerHTML = ''; msg.textContent = 'This IP is blocked for a while (too many wrong passwords).'; return; }
+    if (d === 503) { tb.innerHTML = ''; msg.textContent = 'Remote port access is off: UI_BASIC_AUTH is not set on the server.'; return; }
+    var list = d.ports || [];
+    $('ports-n').textContent = '(' + list.length + ')';
+    msg.textContent = list.length ? 'Live - refreshes every few seconds.' : 'Nothing else is listening right now.';
+    tb.innerHTML = '';
+    list.forEach(function(p) {
+      var tr = document.createElement('tr'), td = document.createElement('td');
+      td.textContent = p.port; tr.appendChild(td);
+      td = document.createElement('td'); td.textContent = p.label || ''; tr.appendChild(td);
+      td = document.createElement('td'); var a = document.createElement('a');
+      a.href = p.path; a.target = '_blank'; a.rel = 'noopener'; a.textContent = location.host + p.path; a.style.color = '#38bdf8';
+      td.appendChild(a); tr.appendChild(td); tb.appendChild(tr);
+    });
+  }).catch(function() {});
+}
 function loop() {
   if (document.hidden) { setTimeout(loop, 2000); return; }      // hidden tab: no requests -> server goes idle
+  if ((_portsTick++ % 2) === 0) { updatePorts(); }               // ports: every 4 s
   updateStats().then(function(){ setTimeout(loop, 2000); }, function(){ setTimeout(loop, 2000); });
 }
 $('bk-btn').addEventListener('click', requestBackup);
@@ -478,7 +523,7 @@ loop();
 </html>
 """
 
-SILENT_ROUTES = {'/', '/api/stats', '/picoclaw/status.json'}
+SILENT_ROUTES = {'/', '/api/stats', '/api/ports', '/picoclaw/status.json'}
 
 
 def _is_picoclaw_path(path):
@@ -491,6 +536,15 @@ _ABS_LINK_RE = re.compile(r'''(\s(?:src|href|action)=["'])/(?!/|picoclaw/)''', r
 def rewrite_html_links(html):
     """Best effort: make root-absolute links of the proxied UI work under /picoclaw/ (JS-built URLs are not touched)."""
     return _ABS_LINK_RE.sub(lambda m: m.group(1) + PICOCLAW_PREFIX + "/", html)
+
+
+_LOGIN_PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Hermes login</title><style>body{background:#0f172a;color:#f8fafc;font:16px system-ui,sans-serif;display:flex;align-items:center;
+justify-content:center;min-height:100vh;margin:0}.c{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:28px;width:340px;max-width:92vw}
+h1{font-size:22px;color:#38bdf8;margin:0 0 14px;text-align:center}input{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;
+border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:16px;margin-bottom:12px}button{width:100%;padding:12px;border:0;border-radius:8px;
+background:#0ea5e9;color:#fff;font-weight:600;font-size:16px;cursor:pointer}.err{color:#f87171;font-size:14px;margin:10px 0 0;text-align:center}
+p{text-align:center;color:#94a3b8}</style></head><body><div class=c>{{BODY}}</div></body></html>"""
 
 
 class PingHandler(http.server.BaseHTTPRequestHandler):
@@ -514,18 +568,150 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def _authorized(self):
-        if not UI_BASIC_AUTH:
+    # ── access control (shared by /picoclaw, /<port>/, /api/ports and the login form) ──
+    def _client_ip(self):
+        return GUARD.client_ip(self.headers, self.client_address[0])
+
+    def _blocked_page(self, left):
+        body = _LOGIN_PAGE.replace("{{BODY}}", (
+            "<h1>&#128683; Blocked</h1><p class=err>Too many wrong passwords from your IP.</p>"
+            f"<p>Try again in <b>{webguard.human_duration(left)}</b>.</p>"))
+        self._send(429, "text/html; charset=utf-8", body, {"Retry-After": str(left), "Cache-Control": "no-store"})
+
+    def _has_session(self):
+        return GUARD.valid_cookie(webguard.parse_cookies(self.headers.get("Cookie", "")).get(webguard.COOKIE))
+
+    def _authorized(self, realm="Hermes", must_have_password=False):
+        """True when the request may continue; otherwise the response has already been written.
+        Accepts the login cookie or HTTP Basic (UI_BASIC_AUTH). Wrong credentials count towards the IP block."""
+        if not GUARD.enabled:
+            if must_have_password:
+                self._send(503, "text/plain; charset=utf-8",
+                           "Remote access is switched off: set the UI_BASIC_AUTH environment variable (user:password).")
+                return False
+            return True                                   # old behaviour: no password configured -> open
+        ip = self._client_ip()
+        left = GUARD.blocked_for(ip)
+        if left:
+            self._blocked_page(left)
+            return False
+        if self._has_session():
             return True
         hdr = self.headers.get("Authorization", "")
-        if hdr.lower().startswith("basic "):
-            try:
-                if base64.b64decode(hdr[6:]).decode("utf-8") == UI_BASIC_AUTH:
-                    return True
-            except Exception:  # noqa: BLE001
-                pass
-        self._send(401, "text/plain", "Authentication required", {"WWW-Authenticate": 'Basic realm="PicoClaw"'})
+        if hdr and GUARD.check_basic(hdr):
+            GUARD.record_ok(ip)
+            return True
+        if hdr:                                            # credentials were sent and are wrong
+            _left, blocked = GUARD.record_fail(ip)
+            if blocked:
+                self._blocked_page(blocked)
+                return False
+        self._send(401, "text/plain", "Authentication required", {"WWW-Authenticate": f'Basic realm="{realm}"'})
         return False
+
+    def _need_login(self):
+        """Port / API access without a session: browsers go to the login form, scripts get a plain 401."""
+        if not GUARD.enabled:
+            self._send(503, "text/plain; charset=utf-8",
+                       "Remote access is switched off: set the UI_BASIC_AUTH environment variable (user:password).")
+            return False
+        ip = self._client_ip()
+        left = GUARD.blocked_for(ip)
+        if left:
+            self._blocked_page(left)
+            return False
+        if self._has_session():
+            return True
+        hdr = self.headers.get("Authorization", "")
+        if hdr and GUARD.check_basic(hdr):                 # API clients may also use Basic
+            GUARD.record_ok(ip)
+            return True
+        if hdr:
+            _l, blocked = GUARD.record_fail(ip)
+            if blocked:
+                self._blocked_page(blocked)
+                return False
+        if self.command in ("GET", "HEAD") and "text/html" in self.headers.get("Accept", ""):
+            nxt = urllib.parse.quote(self.path, safe="/?=&%")
+            self._send(302, "text/plain", b"", {"Location": "/_login?next=" + nxt, "Cache-Control": "no-store"})
+        else:
+            self._send(401, "application/json", json.dumps({"error": "login required", "login": "/_login"}),
+                       {"Cache-Control": "no-store"})
+        return False
+
+    @staticmethod
+    def _safe_next(n):
+        n = n or "/memory"
+        return n if n.startswith("/") and not n.startswith("//") and "\\" not in n and "\n" not in n and "\r" not in n else "/memory"
+
+    def _login(self, method):
+        if not GUARD.enabled:
+            self._send(503, "text/plain; charset=utf-8",
+                       "Remote access is switched off: set the UI_BASIC_AUTH environment variable (user:password).")
+            return
+        ip = self._client_ip()
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        nxt = self._safe_next((q.get("next") or [""])[0])
+        left = GUARD.blocked_for(ip)
+        if left:
+            self._blocked_page(left)
+            return
+        err = ""
+        if method == "POST":
+            try:
+                n = min(int(self.headers.get("Content-Length") or 0), 4096)
+            except ValueError:
+                n = 0
+            form = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8", "replace"))
+            nxt = self._safe_next((form.get("next") or [nxt])[0])
+            if GUARD.check_password((form.get("password") or [""])[0]):
+                GUARD.record_ok(ip)
+                secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+                self._send(303, "text/plain", b"", {
+                    "Location": nxt, "Cache-Control": "no-store",
+                    "Set-Cookie": f"{webguard.COOKIE}={GUARD.make_cookie()}; Path=/; HttpOnly; SameSite=Lax; "
+                                  f"Max-Age={webguard.SESSION_SECS}{secure}"})
+                return
+            time.sleep(0.7)                                # slows down guessing a little more
+            remaining, blocked = GUARD.record_fail(ip)
+            if blocked:
+                self._blocked_page(blocked)
+                return
+            err = f"Wrong password. {remaining} attempt(s) left before your IP is blocked for " \
+                  f"{webguard.human_duration(GUARD.block_secs)}."
+        body = _LOGIN_PAGE.replace("{{BODY}}", (
+            "<h1>&#128274; Hermes</h1><form method=post action=\"/_login\">"
+            f"<input type=hidden name=next value=\"{html.escape(nxt, quote=True)}\">"
+            "<input type=password name=password placeholder=Password autocomplete=current-password autofocus>"
+            "<button>Open</button></form>" + (f"<p class=err>{html.escape(err)}</p>" if err else "")))
+        self._send(200, "text/html; charset=utf-8", body, {"Cache-Control": "no-store"})
+
+    # ── /api/ports : live list of everything listening inside this container ──
+    def _api_ports(self):
+        if not self._need_login():
+            return
+        self._send(200, "application/json", json.dumps({"ports": portproxy.port_list(PUBLIC_PORT), "ts": int(time.time())}),
+                   {"Cache-Control": "no-store"})
+
+    # ── /<port>/... : reverse proxy to 127.0.0.1:<port> ──
+    def _port_route(self, method):
+        pp = portproxy.parse_path(self.path)
+        port, rest, query, bare = pp
+        if not self._need_login():
+            return
+        if not (0 < port <= portproxy.MAX_PORT) or port in portproxy.excluded_ports(PUBLIC_PORT):
+            self._send(403, "text/plain; charset=utf-8", f"Port {port} cannot be opened through this route.")
+            return
+        if bare:                                          # /8100  ->  /8100/   (relative links need the slash)
+            self._send(302, "text/plain", b"", {"Location": f"/{port}/"})
+            return
+        if not portproxy.port_open(port):
+            self._send(502, "text/html; charset=utf-8",
+                       f"<meta charset=utf-8><body style='font:16px system-ui;padding:2rem'>Nothing is listening on "
+                       f"port <b>{port}</b> right now.<p><a href='/memory'>&larr; dashboard</a></p>")
+            return
+        self.command = method
+        portproxy.proxy(self, port, rest, query, self._client_ip(), webguard.COOKIE)
 
     # ── /picoclaw ──
     def _picoclaw(self, method):
@@ -593,7 +779,16 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
     # ── routes ──
     def do_GET(self):
         route = self.path.split("?", 1)[0]
-        if _is_picoclaw_path(self.path):
+        if portproxy.parse_path(self.path):
+            self._port_route("GET")
+        elif route == "/_login":
+            self._login("GET")
+        elif route == "/_logout":
+            self._send(303, "text/plain", b"", {"Location": "/_login", "Cache-Control": "no-store",
+                                                "Set-Cookie": f"{webguard.COOKIE}=; Path=/; Max-Age=0; HttpOnly"})
+        elif route == "/api/ports":
+            self._api_ports()
+        elif _is_picoclaw_path(self.path):
             self._picoclaw("GET")
         elif route == '/memory':
             self._send(200, 'text/html; charset=utf-8', HTML_PAGE)
@@ -611,7 +806,9 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, 'text/html', b"Hermes Agent is Alive and Running!")
 
     def _write_method(self, method):
-        if _is_picoclaw_path(self.path):
+        if portproxy.parse_path(self.path):
+            self._port_route(method)
+        elif _is_picoclaw_path(self.path):
             self._picoclaw(method)
         else:
             self.send_response(404)
@@ -619,6 +816,9 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        if self.path.split("?", 1)[0] == "/_login":
+            self._login("POST")
+            return
         if self.path.split("?", 1)[0] == "/api/backup-now":
             if not self._authorized():          # UI_BASIC_AUTH (when set) protects the button too
                 return
@@ -638,7 +838,9 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
         self._write_method("PATCH")
 
     def do_HEAD(self):
-        if _is_picoclaw_path(self.path):
+        if portproxy.parse_path(self.path):
+            self._port_route("HEAD")
+        elif _is_picoclaw_path(self.path):
             self._picoclaw("HEAD")
         else:
             self.send_response(200)
@@ -651,7 +853,7 @@ if __name__ == "__main__":
         import fsd; fsd.start()
     except Exception as e:
         print(f"fsd: not started: {e}", flush=True)
-    port = int(os.environ.get("PORT", 10000))
+    port = PUBLIC_PORT
     # Threaded: a slow request (UI proxy, many pollers) must never block the platform's health check on "/".
     http.server.ThreadingHTTPServer.daemon_threads = True
     httpd = http.server.ThreadingHTTPServer(('0.0.0.0', port), PingHandler)
