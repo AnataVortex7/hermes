@@ -8,7 +8,7 @@ This watchdog is tiny (reads a few cgroup files per second, scans /proc only whe
   SIGKILL that job's whole process tree, tell the agent why (via llm_proxy.py) and tell the owner (Telegram).
 
 Main functions are NEVER killed: PicoClaw gateway, keep_alive.py, llm_proxy.py, ram_guard.py, start.sh, tailscaled,
-rclone, notify.py, tsports (+ children of the services). If the biggest process is one of those, nothing is killed
+tgbak, tg_backup.py, notify.py, tsports (+ children of the services). If the biggest process is one of those, nothing is killed
 (only logged + notified).
 
 Commands:   ram_guard.py            run the watchdog (started by start.sh)
@@ -62,7 +62,7 @@ EVENTS = os.path.join(STATE_DIR, "events.jsonl")
 
 # main functions: never killed. SERVICES also protect their children; the others protect only themselves
 # (start.sh is the parent of every orphaned agent process, picoclaw is the parent of every agent command).
-SERVICES = {"keep_alive.py", "llm_proxy.py", "ram_guard.py", "tailscaled", "tailscale", "tsports", "rclone", "notify.py"}
+SERVICES = {"keep_alive.py", "llm_proxy.py", "ram_guard.py", "tailscaled", "tailscale", "tsports", "tgbak", "tg_backup.py", "notify.py"}
 SELF_ONLY = {"start.sh", "picoclaw"}
 EXTRA = re.compile(os.environ["RAM_GUARD_PROTECT"]) if os.environ.get("RAM_GUARD_PROTECT") else None
 SHELLS = {"sh", "bash", "dash", "zsh", "timeout", "nohup", "setsid", "env", "stdbuf", "time"}

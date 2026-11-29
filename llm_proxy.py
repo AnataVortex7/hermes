@@ -501,7 +501,7 @@ PROTECT = (os.environ.get("PROTECT_SYSTEM", "1").strip() != "0")
 
 _PROT_PATH_RE = re.compile(
     r"(?<![\w.\-])(?:/app|/usr|/etc|/bin|/sbin|/lib|/lib64|/opt/pw)(?=/|\s|$|[\"'`;|&)])"
-    r"|\.picoclaw/(?:config\.json|\.security\.yml)\b|rclone\.conf\b"
+    r"|\.picoclaw/(?:config\.json|\.security\.yml)\b|rclone\.conf\b|tgbak\.json\b"
 )
 _READ_CMDS = {"cat", "ls", "head", "tail", "grep", "egrep", "wc", "diff", "stat", "file", "less", "more",
               "cd", "echo", "pwd", "du", "tree", "sha256sum", "md5sum", "which", "type", "test", "["}

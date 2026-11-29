@@ -1,4 +1,4 @@
-"""Tests for backup_status.py, the dashboard backup card/button, and the sync function in start.sh (fake rclone)."""
+"""Tests for backup_status.py, the dashboard backup card/button, and the sync function in start.sh (fake tg_backup.py)."""
 import json
 import os
 import re
@@ -96,29 +96,24 @@ class StatusModuleTests(unittest.TestCase):
 
 
 class StartShSyncTests(unittest.TestCase):
-    """Runs the real sync_to_cloud() text from start.sh with a fake rclone."""
+    """Runs the real sync_to_cloud() text from start.sh with a fake tg_backup.py."""
 
     def run_sync(self, fake_rc):
         tmp = tempfile.mkdtemp()
-        bin_dir = os.path.join(tmp, "bin")
-        os.makedirs(bin_dir)
-        rc = os.path.join(bin_dir, "rclone")
-        with open(rc, "w") as fh:
-            fh.write('#!/bin/bash\nif [ "$1" = "sync" ]; then echo "ERROR : file.txt: boom" >&2; exit %d; fi\nexit 0\n' % fake_rc)
-        os.chmod(rc, os.stat(rc).st_mode | stat.S_IEXEC)
-        os.makedirs(os.path.join(tmp, ".config", "rclone"))
-        open(os.path.join(tmp, ".config", "rclone", "rclone.conf"), "w").close()
+        fake = os.path.join(tmp, "tg_backup.py")
+        with open(fake, "w") as fh:
+            fh.write("import sys\nif %d:\n    print('ERROR: boom'); sys.exit(%d)\n" % (fake_rc or 0, fake_rc or 0))
         with open(os.path.join(ROOT, "start.sh"), encoding="utf-8") as fh:
             sh = fh.read()
         start = sh.index('BACKUP_INTERVAL="${BACKUP_INTERVAL:-300}"')
-        end = sh.index("\necho \">> Initial sync to Drive...\"")
-        func = sh[start:end].replace("/app/backup_status.py", os.path.join(ROOT, "backup_status.py"))
+        end = sh.index("\necho \">> Initial backup to tgstorage...\"")
+        func = (sh[start:end].replace("/app/backup_status.py", os.path.join(ROOT, "backup_status.py"))
+                .replace("/app/tg_backup.py", fake))
         status = os.path.join(tmp, "status.json")
         script = (
-            'export PATH="%s:$PATH" HOME="%s" BACKUP_STATUS_FILE="%s"\n'
-            'REMOTE_BACKUP=gdrive:x; PICOCLAW_REMOTE=gdrive:x/picoclaw; SYNC_SAFE=%s\n'
-            'rclone_sync() { rclone "$@"; }\npicoclaw_sync() { rclone "$@"; }\npack_pyuser() { return 1; }\n'
-            % (bin_dir, tmp, status, "1" if fake_rc is not None else "0")
+            'export HOME="%s" BACKUP_STATUS_FILE="%s"\n'
+            'TG_OK=1; SYNC_SAFE=%s; PERSIST_ENABLED=0\n'
+            % (tmp, status, "1" if fake_rc is not None else "0")
         ) + func + "\nsync_to_cloud full\n"
         subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
         return bs.read_state(status)
@@ -127,11 +122,11 @@ class StartShSyncTests(unittest.TestCase):
         st = self.run_sync(0)
         self.assertEqual((st["state"], st["ok_count"]), ("ok", 1))
 
-    def test_failed_rclone_is_no_longer_swallowed(self):
+    def test_failed_backup_is_not_swallowed(self):
         st = self.run_sync(1)
         self.assertEqual(st["state"], "failed")
         self.assertIn("boom", st["last_error"])
-        self.assertIn("rclone exit 1/1", st["last_error"])
+        self.assertIn("tgbak exit 1", st["last_error"])
 
 
 def free_port():

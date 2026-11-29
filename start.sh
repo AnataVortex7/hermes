@@ -10,7 +10,7 @@ exec > >(tee -a /tmp/server.log) 2>&1
 echo "=== [PicoW Clow Koyeb Instant Startup & Background Sync] ==="
 
 rm -f /tmp/shutting_down /tmp/restore_progress.json /tmp/restore.log /tmp/setup_picoclaw.log /tmp/picoclaw.log /tmp/stream_proxy.log /tmp/backup_now /tmp/backup_status.json
-# Boot stamp for persist.py: every file created/changed after this moment is saved to Drive and restored after a restart.
+# Boot stamp for persist.py: every file created/changed after this moment is saved to the tgstorage backup and restored after a restart.
 # (kept if it already exists, so a supervisor re-running this script in the same container does not forget earlier changes)
 [ -f /tmp/persist.boot ] || : > /tmp/persist.boot
 
@@ -58,7 +58,7 @@ sections = [
     ("picoclaw gateway", "/tmp/picoclaw.log", 35),
     ("setup_picoclaw.py", "/tmp/setup_picoclaw.log", 20),
     ("llm_proxy.py", "/tmp/stream_proxy.log", 15),
-    ("rclone restore", "/tmp/restore.log", 15),
+    ("tgstorage restore", "/tmp/restore.log", 15),
 ]
 out = []
 for title, path, nlines in sections:
@@ -73,7 +73,7 @@ PY
 }
 
 if [ "${NOTIFY_ON_BOOT:-1}" = "1" ]; then
-  notify "🔄 Server restart झाला. Google Drive वरून history restore सुरू आहे...
+  notify "🔄 Server restart झाला. tgstorage (Telegram) वरून history restore सुरू आहे...
 PicoClaw अजून start केलेला नाही - restore पूर्ण झाल्यावर 'ready' message येईल, तोपर्यंत message पाठवू नका."
 fi
 
@@ -115,7 +115,7 @@ mkdir -p ~/.picow_clow ~/.picoclaw
 
 # Persistent Python packages: EVERY pip install (pip, pip3, `python3 -m pip`,
 # run by the agent or by hand) goes to ~/.picow_clow/pyuser, which is synced to
-# Drive and restored on boot. This does not depend on the bin/ wrappers, which
+# the tgstorage backup and restored on boot. This does not depend on the bin/ wrappers, which
 # `python3 -m pip install ...` bypasses.
 export PYTHONUSERBASE="$HOME/.picow_clow/pyuser"
 export PIP_USER=1
@@ -134,149 +134,54 @@ export PLAYWRIGHT_BROWSERS_PATH="\${PLAYWRIGHT_BROWSERS_PATH:-/opt/pw}"
 export PATH="/app/bin:$PYTHONUSERBASE/bin:\$PATH"
 EOF_PROFILE
 
-# 2. Setup Rclone configuration
-mkdir -p ~/.config/rclone
-if [ -n "$RCLONE_CONFIG_BASE64" ]; then
-  echo ">> Configuring rclone from RCLONE_CONFIG_BASE64..."
-  echo "$RCLONE_CONFIG_BASE64" | base64 -d > ~/.config/rclone/rclone.conf
-elif [ -n "$RCLONE_CONFIG" ]; then
-  echo ">> Configuring rclone from RCLONE_CONFIG..."
-  echo "$RCLONE_CONFIG" > ~/.config/rclone/rclone.conf
+# 2. tgstorage (Telegram) backup - replaces rclone / Google Drive.
+# Set TGBAK_URL and TGBAK_TOKEN as environment variables (Koyeb). The values after ":-" are only a FALLBACK that is used
+# when the variables are not set. A token written here is visible to everyone who can read this repo - once the env vars
+# are set on Koyeb, delete the token from this file.
+export TGBAK_URL="${TGBAK_URL:-https://dangerous-pet-mpsc-7c9b4b98.koyeb.app}"
+export TGBAK_TOKEN="${TGBAK_TOKEN:-bk_tok_7c4db876a053328cb360865912753639}"
+export TGBAK_NAME="${TGBAK_NAME:-hermes-state.tar.gz}"
+TG_OK=0
+if [ -n "$TGBAK_URL" ] && [ -n "$TGBAK_TOKEN" ] && [ -f /app/tg_backup.py ] && command -v tgbak >/dev/null 2>&1; then
+  TG_OK=1
+  echo ">> [tgbak] backup server: $TGBAK_URL (token ${TGBAK_TOKEN:0:10}...)"
+else
+  echo ">> [tgbak] NOT configured (TGBAK_URL / TGBAK_TOKEN missing or tgbak not installed) - backup and restore are OFF"
 fi
 
-REMOTE_BACKUP="${RCLONE_REMOTE:-gdrive:picow_clow_backup}"
-
-RCLONE_EXCLUDES=(--exclude "cache/**" --exclude "audio_cache/**" --exclude "image_cache/**" --exclude "runtime/**" --exclude "node_modules/**" --exclude ".env")
-rclone_sync() {
-  rclone "$@" "${RCLONE_EXCLUDES[@]}"
-}
-
-# PicoClaw state (sessions, memory, workspace) is backed up next to the rest.
-# config.json / .security.yml hold the bot token + API key, so they are NOT
-# synced to Drive - they are regenerated from env vars on every boot.
-PICOCLAW_REMOTE="${REMOTE_BACKUP}/picoclaw"
-PICOCLAW_EXCLUDES=(--exclude "config.json" --exclude ".security.yml" --exclude "*.log" --exclude "*.pid" --exclude "*.lock" --exclude "*.sock" --exclude "cache/**")
-picoclaw_sync() {
-  rclone "$@" "${PICOCLAW_EXCLUDES[@]}"
-}
-
-# Python packages (~/.picow_clow/pyuser) are thousands of tiny files. Google Drive handles ~1 small file per second,
-# so restoring them one by one takes hours. They are therefore stored on Drive as ONE archive
-# (archives/pyuser.tar.gz) and the pyuser/ folder itself is excluded from the file-by-file sync.
-ARCHIVE_DIR=~/.picow_clow/archives
-PYUSER_ARCHIVE="$ARCHIVE_DIR/pyuser.tar.gz"
-USE_PYUSER_ARCHIVE=0
-
-pyuser_fingerprint() {  # changes when a package file is added / removed / modified (names, sizes, mtimes in seconds)
-  find "$PYTHONUSERBASE" -type f -not -path '*/__pycache__/*' -printf '%P %s %Ts\n' 2>/dev/null | sort | md5sum | cut -d' ' -f1
-}
-
-# pack_pyuser <full|quick>: returns 0 when a usable archive exists (so pyuser/ can be excluded from the file sync).
-#   full  = repack first when packages changed (periodic sync; low priority, runs in the background)
-#   quick = never repack (initial + shutdown sync must be fast); the last archive stays valid
-pack_pyuser() {
-  local mode="${1:-full}" fp tmp
-  if [ "$mode" = "quick" ]; then
-    [ -f "$PYUSER_ARCHIVE" ] && return 0
-    return 1
-  fi
-  [ -d "$PYTHONUSERBASE" ] && [ -n "$(find "$PYTHONUSERBASE" -type f -print -quit 2>/dev/null)" ] || return 1
-  fp=$(pyuser_fingerprint)
-  if [ -f "$PYUSER_ARCHIVE" ] && [ "$(cat "$ARCHIVE_DIR/pyuser.fp" 2>/dev/null)" = "$fp" ]; then
-    return 0
-  fi
-  mkdir -p "$ARCHIVE_DIR"
-  tmp="$PYUSER_ARCHIVE.tmp"
-  echo ">> Packing Python packages into one archive..."
-  if nice -n 19 tar -C ~/.picow_clow --exclude='__pycache__' -I 'gzip -1' -cf "$tmp" pyuser 2>/dev/null; then
-    mv -f "$tmp" "$PYUSER_ARCHIVE" && echo "$fp" > "$ARCHIVE_DIR/pyuser.fp"
-    echo ">> Python packages archive: $(du -h "$PYUSER_ARCHIVE" | cut -f1)"
-    return 0
-  fi
-  rm -f "$tmp"
-  echo ">> Packing Python packages failed - they stay in the file-by-file sync"
-  return 1
-}
-
-unpack_pyuser() {  # after a successful restore that used the archive
-  [ "$USE_PYUSER_ARCHIVE" = "1" ] && [ -f "$PYUSER_ARCHIVE" ] || return 0
-  echo ">> Unpacking Python packages archive..."
-  progress_stage unpacking "Unpacking saved Python packages..."
-  rm -rf "$PYTHONUSERBASE"
-  if tar -C ~/.picow_clow -I 'gzip -d' -xf "$PYUSER_ARCHIVE"; then
-    echo ">> Python packages unpacked."
-  else
-    echo ">> Unpacking Python packages FAILED - they will be re-installed from pip.list if recorded there"
-    rm -rf "$PYTHONUSERBASE"
-  fi
-}
-
-# Live restore progress for the /memory dashboard (percent, MB, speed, time left). See restore_progress.py.
+# Live restore progress for the /memory dashboard (percent, MB, speed, time left). See restore_progress.py / tg_backup.py.
 progress_stage() {  # progress_stage <stage> <message> [--clean-start]
   [ -f /app/restore_progress.py ] || return 0
   python3 /app/restore_progress.py --stage "$1" --message "$2" ${3:-} >/dev/null 2>&1 || true
 }
 
-# Restore speed. rclone defaults (4 transfers, 8 checkers, Drive pacer 100ms = ~10 requests/s) are very slow for a backup made
-# of many small files. Tunable with RESTORE_TRANSFERS / RESTORE_CHECKERS / RESTORE_EXTRA_FLAGS. The faster Drive pacer is used
-# ONLY when your own Google API client_id is in the rclone config: the shared default rclone client is throttled by Google
-# and would answer with 403 rateLimitExceeded errors.
-RESTORE_SPEED=(--transfers "${RESTORE_TRANSFERS:-8}" --checkers "${RESTORE_CHECKERS:-16}")
-if grep -qE '^[[:space:]]*client_id[[:space:]]*=[[:space:]]*[^[:space:]]' ~/.config/rclone/rclone.conf 2>/dev/null; then
-  RESTORE_SPEED+=(--drive-pacer-min-sleep 10ms --drive-pacer-burst 200)
-  _SECRET=$(grep -cE '^[[:space:]]*client_secret[[:space:]]*=[[:space:]]*[^[:space:]]' ~/.config/rclone/rclone.conf 2>/dev/null)
-  if [ "${_SECRET:-0}" -gt 0 ]; then
-    echo ">> [rclone] own Google client_id + client_secret found -> fast Drive mode ON"
-  else
-    echo ">> [rclone] client_id found but client_secret is MISSING -> add client_secret too (fast mode may fail)"
-  fi
-elif [ -f ~/.config/rclone/rclone.conf ]; then
-  echo ">> [rclone] NO own client_id in the rclone config -> using rclone's shared Google client (slow, ~1 small file/s). See README 'Restore speed'."
-fi
-# shellcheck disable=SC2206
-[ -n "${RESTORE_EXTRA_FLAGS:-}" ] && RESTORE_SPEED+=(${RESTORE_EXTRA_FLAGS})
-
-# One restore attempt: both rclone syncs, with live progress. Falls back to the plain commands if the helper is missing.
+# One restore attempt. tg_backup.py exit codes: 0 restored, 3 no backup exists yet (fresh start = fine), 2 failed.
 do_restore() {
-  local px=()
-  USE_PYUSER_ARCHIVE=0
-  if rclone lsf "$REMOTE_BACKUP/archives" --files-only 2>/dev/null | grep -qx 'pyuser.tar.gz'; then
-    px=(--exclude "pyuser/**"); USE_PYUSER_ARCHIVE=1
-    echo ">> Python packages come from one archive (fast path)"
-  else
-    echo ">> No packages archive on Drive yet - restoring pyuser/ file by file (slow, one time; an archive is made after the first periodic sync)"
-  fi
-  if [ -f /app/restore_progress.py ]; then
-    python3 /app/restore_progress.py --attempt "$ATTEMPT" --attempts "${RESTORE_MAX_ATTEMPTS:-2}" -- \
-      "History and settings" rclone sync "$REMOTE_BACKUP" ~/.picow_clow/ "${RCLONE_EXCLUDES[@]}" --exclude "picoclaw/**" "${px[@]}" --drive-chunk-size 8M "${RESTORE_SPEED[@]}" \
-      +++ "PicoClaw data" rclone sync "$PICOCLAW_REMOTE" ~/.picoclaw/ "${PICOCLAW_EXCLUDES[@]}" --drive-chunk-size 8M "${RESTORE_SPEED[@]}"
-  else
-    rclone_sync sync "$REMOTE_BACKUP" ~/.picow_clow/ --drive-chunk-size 8M --exclude "picoclaw/**" "${px[@]}" "${RESTORE_SPEED[@]}" \
-      && picoclaw_sync sync "$PICOCLAW_REMOTE" ~/.picoclaw/ --drive-chunk-size 8M "${RESTORE_SPEED[@]}"
-  fi
+  python3 /app/tg_backup.py restore --attempt "$ATTEMPT" --attempts "${RESTORE_MAX_ATTEMPTS:-2}"
+  local rc=$?
+  [ "$rc" = "3" ] && return 0
+  return "$rc"
 }
 
-# 3. Restore from Google Drive (ensure remote folder exists or handle first run)
-# SYNC_SAFE=1 only if the restore finished OK. Otherwise the background sync
-# is disabled, so an empty local folder can never wipe the Drive backup.
+# 3. Restore from tgstorage (Telegram)
+# SYNC_SAFE=1 only if the restore finished OK. Otherwise the background backup is disabled, so an empty local
+# folder can never replace the good backup on the server.
 SYNC_SAFE=0
 RESTORE_OK=0
 RESTORE_SECS=0
 CLEAN_START=0
-if [ -f ~/.config/rclone/rclone.conf ]; then
+if [ "$TG_OK" = "1" ]; then
   # PicoClaw is NOT started until the restore has fully succeeded; a failed restore is retried
-  # (otherwise it would start with an empty history and the next sync would overwrite Drive).
+  # (otherwise it would start with an empty history and the next backup would replace the good one).
   #   After RESTORE_MAX_ATTEMPTS (default 2) failed attempts PicoClaw starts with a CLEAN history
-  #   (half-restored files are wiped first). Background sync to Drive stays DISABLED for that run
-  #   so the old backup on Drive is never overwritten. The next restart tries the restore again.
+  #   (half-restored files are wiped first). Background backup stays DISABLED for that run
+  #   so the old backup is never replaced. The next restart tries the restore again.
   #   RESTORE_MAX_ATTEMPTS=0 or ALLOW_START_WITHOUT_RESTORE=0 -> never start without a restore (retry forever)
   RESTORE_START=$(date +%s)
   ATTEMPT=0
   while true; do
     ATTEMPT=$((ATTEMPT + 1))
-    echo ">> Restore attempt $ATTEMPT from Google Drive ($REMOTE_BACKUP)..."
-    rclone mkdir "$REMOTE_BACKUP" 2>/dev/null || true
-    rclone mkdir "$PICOCLAW_REMOTE" 2>/dev/null || true
+    echo ">> Restore attempt $ATTEMPT from tgstorage ($TGBAK_URL)..."
     : > /tmp/restore.log
     if do_restore >> /tmp/restore.log 2>&1; then
       cat /tmp/restore.log
@@ -291,19 +196,19 @@ if [ -f ~/.config/rclone/rclone.conf ]; then
     if [ "${RESTORE_MAX_ATTEMPTS:-2}" -gt 0 ] && [ "$ATTEMPT" -ge "${RESTORE_MAX_ATTEMPTS:-2}" ] \
        && [ "${ALLOW_START_WITHOUT_RESTORE:-1}" = "1" ]; then
       echo ">> Restore failed $ATTEMPT times -> wiping partial local state and starting with a CLEAN history."
-      # Local-only wipe (container disk). Drive is untouched because SYNC_SAFE stays 0.
+      # Local-only wipe (container disk). The backup on the server is untouched because SYNC_SAFE stays 0.
       find ~/.picoclaw ~/.picow_clow -mindepth 1 -delete 2>/dev/null || true
       mkdir -p ~/.picow_clow ~/.picoclaw
       CLEAN_START=1
       progress_stage clean_start "Restore failed ${ATTEMPT} times - starting with a CLEAN history" --clean-start
       notify "🧹 Restore $ATTEMPT वेळा फेल झाला, म्हणून PicoClaw CLEAN history ने start होतोय (जुनी history या वेळी नाही).
-⚠️ Drive वरचा जुना backup सुरक्षित ठेवण्यासाठी या run चा Drive sync बंद आहे. Drive ठीक झाल्यावर Koyeb मध्ये redeploy/restart केला की जुनी history परत येईल.
+⚠️ जुना backup सुरक्षित ठेवण्यासाठी या run चा backup बंद आहे. tgstorage ठीक झाल्यावर Koyeb मध्ये redeploy/restart केला की जुनी history परत येईल.
 
 📋 Error Log:
 ${RESTORE_ERR:-(कोणताही error log सापडला नाही)}"
       break
     fi
-    [ "$ATTEMPT" = "1" ] && notify "⚠️ Drive restore फेल झाला (attempt 1). PicoClaw अजून start केलेला नाही, परत प्रयत्न करतोय...
+    [ "$ATTEMPT" = "1" ] && notify "⚠️ tgstorage restore फेल झाला (attempt 1). PicoClaw अजून start केलेला नाही, परत प्रयत्न करतोय...
 
 📋 Error Log:
 ${RESTORE_ERR:-(कोणताही error log सापडला नाही)}"
@@ -311,23 +216,23 @@ ${RESTORE_ERR:-(कोणताही error log सापडला नाही)
     sleep 20
   done
 else
-  progress_stage no_restore "No rclone config - nothing to restore (fresh state)"
-  echo ">> No rclone config - nothing to restore (fresh state)."
-  notify "⚠️ rclone config नाही, म्हणून Drive restore झालं नाही (fresh state). RCLONE_CONFIG_BASE64 तपासा."
+  progress_stage no_restore "tgstorage not configured - nothing to restore (fresh state)"
+  echo ">> tgstorage not configured - nothing to restore (fresh state)."
+  notify "⚠️ tgstorage (TGBAK_URL / TGBAK_TOKEN) सेट नाही, म्हणून restore झालं नाही (fresh state). env तपासा."
 fi
 
-[ "$RESTORE_OK" = "1" ] && unpack_pyuser
+mkdir -p "$PYTHONUSERBASE"
 mkdir -p "$PYTHONUSERBASE"
 
 # 3a. Put back everything you created/changed with the terminal or the file manager (persist.py, one archive).
-# PERSIST_SAFE=1 only when this worked: if the archive is unreadable the Drive copy is left alone (never overwritten).
+# PERSIST_SAFE=1 only when this worked: if the archive is unreadable the backup copy is left alone (never overwritten).
 PERSIST_SAFE=0
 if [ "${PERSIST_ENABLED:-1}" != "0" ] && [ "$RESTORE_OK" = "1" ]; then
   progress_stage unpacking "Restoring your saved files and folders..."
   if python3 /app/persist.py unpack; then
     PERSIST_SAFE=1
   else
-    notify "⚠️ तुझ्या saved files चा archive (system.tar.gz) वाचता आला नाही. Drive वरची जुनी copy सुरक्षित ठेवण्यासाठी या run मध्ये ती overwrite होणार नाही."
+    notify "⚠️ तुझ्या saved files चा archive (system.tar.gz) वाचता आला नाही. tgstorage वरची जुनी copy सुरक्षित ठेवण्यासाठी या run मध्ये ती overwrite होणार नाही."
   fi
 fi
 
@@ -363,35 +268,32 @@ BACKUP_TRIGGER="${BACKUP_TRIGGER_FILE:-/tmp/backup_now}"
 bstatus() { python3 /app/backup_status.py "$@" >/dev/null 2>&1 || true; }
 
 sync_to_cloud() {  # sync_to_cloud <full|quick>
-  if [ -f ~/.config/rclone/rclone.conf ] && [ "$SYNC_SAFE" = "1" ]; then
-    local px=() t0 rc1=0 rc2=0 e1=/tmp/backup_err1.log e2=/tmp/backup_err2.log err
+  if [ "$TG_OK" = "1" ] && [ "$SYNC_SAFE" = "1" ]; then
+    local t0 rc=0 out=/tmp/backup_out.log err
     t0=$(date +%s)
     bstatus start "${1:-full}"
-    pack_pyuser "${1:-full}" && px=(--exclude "pyuser/**")
-    # everything else you changed (files, folders, manual installs) -> archives/system.tar.gz, uploaded by the sync below
+    # everything else you changed (files, folders, manual installs) -> ~/.picow_clow/archives/system.tar.gz, which is part of the backup below
     if [ "${PERSIST_ENABLED:-1}" != "0" ]; then
       python3 /app/persist.py aptsync || true
       [ "$PERSIST_SAFE" = "1" ] && { python3 /app/persist.py pack "${1:-full}" || true; }
     fi
-    rclone mkdir "$REMOTE_BACKUP" 2>/dev/null || true
-    # stderr goes to a file first so the exit code is not lost (it used to be swallowed by `|| true`), then to the log
-    rclone_sync sync ~/.picow_clow/ "$REMOTE_BACKUP" --drive-chunk-size 8M --fast-list --exclude "picoclaw/**" "${px[@]}" 2>"$e1" || rc1=$?
-    cat "$e1" >&2
-    picoclaw_sync sync ~/.picoclaw/ "$PICOCLAW_REMOTE" --drive-chunk-size 8M --fast-list 2>"$e2" || rc2=$?
-    cat "$e2" >&2
-    if [ "$rc1" = "0" ] && [ "$rc2" = "0" ]; then
+    # one tar.gz of ~/.picow_clow + ~/.picoclaw -> tgstorage (skipped when nothing changed). Output goes to a file first
+    # so the exit code is not lost, then to the log.
+    python3 /app/tg_backup.py pack "${1:-full}" >"$out" 2>&1 || rc=$?
+    cat "$out" >&2
+    if [ "$rc" = "0" ]; then
       bstatus done "${1:-full}" ok $(( $(date +%s) - t0 ))
     else
-      err=$(cat "$e1" "$e2" 2>/dev/null | grep -a -E 'ERROR|Failed|Fatal' | tail -n 3 | cut -c1-300 | tr '\n' ' ')
-      echo ">> [backup] FAILED (rclone exit codes: history=$rc1 picoclaw=$rc2) $err"
-      bstatus done "${1:-full}" fail $(( $(date +%s) - t0 )) "rclone exit $rc1/$rc2: $err"
+      err=$(grep -a -E 'ERROR|WARNING|failed|exceeds|Not configured' "$out" 2>/dev/null | tail -n 3 | cut -c1-300 | tr '\n' ' ')
+      echo ">> [backup] FAILED (tgbak exit code: $rc) $err"
+      bstatus done "${1:-full}" fail $(( $(date +%s) - t0 )) "tgbak exit $rc: $err"
     fi
   else
-    bstatus disabled "the Drive restore did not finish, so syncing is switched off to protect the existing backup"
+    bstatus disabled "the restore did not finish (or tgstorage is not configured), so backups are switched off to protect the existing backup"
   fi
 }
 
-echo ">> Initial sync to Drive..."
+echo ">> Initial backup to tgstorage..."
 sync_to_cloud quick
 
 (
@@ -418,7 +320,7 @@ cleanup() {
   [ -n "$TAIL_PID" ] && kill "$TAIL_PID" 2>/dev/null || true
   [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null || true
   kill $SYNC_PID 2>/dev/null || true
-  pkill -TERM -P "$SYNC_PID" 2>/dev/null || true     # an rclone from the loop would otherwise race the final sync
+  pkill -TERM -P "$SYNC_PID" 2>/dev/null || true     # a backup from the loop would otherwise race the final one
   sync_to_cloud quick
   exit 0
 }
@@ -466,10 +368,10 @@ PY
 ⏱ Restore: ${RESTORE_SECS}s | एकूण boot: ${TOTAL}s
 📁 Restored files: ${FILES} | ⏰ Cron jobs: ${JOBS} | 📦 Persisted pip pkgs: ${PKGS}"
     elif [ "$READY" = "1" ] && [ "$CLEAN_START" = "1" ]; then
-      notify "✅ PicoClaw ready - पण CLEAN history ने (Drive restore फेल झाला). Boot: ${TOTAL}s
-ℹ️ या run ची history Drive ला save होणार नाही. Drive ठीक झाल्यावर restart करा."
+      notify "✅ PicoClaw ready - पण CLEAN history ने (tgstorage restore फेल झाला). Boot: ${TOTAL}s
+ℹ️ या run ची history tgstorage ला save होणार नाही. tgstorage ठीक झाल्यावर restart करा."
     elif [ "$READY" = "1" ]; then
-      notify "⚠️ PicoClaw चालू आहे, पण Drive restore पूर्ण नाही झाला. (${TOTAL}s)"
+      notify "⚠️ PicoClaw चालू आहे, पण tgstorage restore पूर्ण नाही झाला. (${TOTAL}s)"
     elif kill -0 "$APP_PID" 2>/dev/null; then
       ERR_LOG=$(collect_error_logs)
       notify "⚠️ PicoClaw process चालू आहे पण /ready check 120s मध्ये आला नाही. (Restore: $([ "$RESTORE_OK" = "1" ] && echo OK || echo NOT-OK))

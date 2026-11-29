@@ -55,7 +55,7 @@ def _split(v):
 
 # never captured, never restored (even if someone puts them in PERSIST_PATHS)
 HARD = ["/proc", "/sys", "/dev", "/run", "/tmp",
-        HOME + "/.cache", HOME + "/.npm/_cacache", HOME + "/.config/rclone", HOME + "/.picoclaw", HOME + "/.picow_clow",
+        HOME + "/.cache", HOME + "/.npm/_cacache", HOME + "/.config/rclone", HOME + "/.config/tgbak.json", HOME + "/.picoclaw", HOME + "/.picow_clow",
         "/usr/local/bin/picoclaw", "/usr/local/bin/tailscale", "/usr/local/bin/tailscaled",
         "/etc/picoclaw-version", "/etc/image-apt-manual"] + _split(os.environ.get("PERSIST_EXCLUDE"))
 # owned by the image / package manager: skipped unless inside one of EXTRA

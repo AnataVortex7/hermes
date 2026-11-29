@@ -348,7 +348,7 @@ function renderStartup(st) {
   var bar = document.querySelector('.sb-bar'), fill = $('banner-bar');
   var title = st.message || 'Starting up...', sub = '', icon = '\u23f3', pct = '', cls = '', indet = false, showGrid = false;
   if (stage === 'scanning' || !stage) {
-    title = stage ? 'Scanning Google Drive backup...' : (st.message || 'Starting up...');
+    title = stage ? 'Scanning the latest backup...' : (st.message || 'Starting up...');
     sub = 'Measuring how much has to be restored, so the progress and time left are accurate.'; indet = true; icon = '🔎';
   } else if (stage === 'restoring') {
     var p = Math.max(0, Math.min(100, Number(r.percent) || 0));
@@ -366,7 +366,7 @@ function renderStartup(st) {
   } else {
     sub = st.message || ''; indet = true;
   }
-  if (r.stalled) { sub = 'No progress update for ' + r.age_seconds + 's - Google Drive may be slow or rclone is stuck. ' + sub; }
+  if (r.stalled) { sub = 'No progress update for ' + r.age_seconds + 's - the backup server (tgstorage) may be slow or stuck. ' + sub; }
   b.className = cls;
   bar.className = 'sb-bar' + (indet ? ' indet' : '');
   $('banner-icon').textContent = icon;

@@ -39,7 +39,6 @@ FROM python:3.10-slim
 
 # Install tools + libatomic1 (Node.js साठी)
 RUN apt-get update && apt-get install -y curl git sudo bash unzip libatomic1 ca-certificates && \
-    curl https://rclone.org/install.sh | bash && \
     rm -rf /var/lib/apt/lists/*
 
 # PicoClaw (single static Go binary, very low RAM) - PINNED version, so every rebuild/restart/redeploy gets
@@ -90,6 +89,7 @@ COPY keep_alive.py /app/keep_alive.py
 COPY fsd.py /app/fsd.py
 COPY termd.py /app/termd.py
 COPY persist.py /app/persist.py
+COPY tg_backup.py /app/tg_backup.py
 COPY webguard.py /app/webguard.py
 COPY portproxy.py /app/portproxy.py
 COPY sysstats.py /app/sysstats.py
@@ -102,6 +102,10 @@ COPY llm_proxy.py /app/llm_proxy.py
 COPY notify.py /app/notify.py
 COPY log_command.py /app/log_command.py
 RUN chmod +x /app/start.sh
+
+# tgbak = backup/restore client for the tgstorage server (Python stdlib only). Replaces rclone.
+COPY tgbak.py /usr/local/bin/tgbak
+RUN chmod +x /usr/local/bin/tgbak
 
 COPY bin/ /app/bin/
 RUN chmod +x /app/bin/*

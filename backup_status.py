@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Google Drive backup status: written by start.sh (CLI below), read by the /memory dashboard (keep_alive.py).
 
-Before this, a failed `rclone sync` was swallowed (`|| true`), so nobody could tell whether the 5-minute backup
+Before this, a failed backup command was swallowed (`|| true`), so nobody could tell whether the 5-minute backup
 really worked. Now every run records start / result / duration / error in a small JSON file (BACKUP_STATUS_FILE,
 default /tmp/backup_status.json), and the dashboard shows "last backup ... ago" plus a "Backup now" button.
 
@@ -143,7 +143,7 @@ def alert_text(s):
     if s["state"] == "disabled":
         return "Drive backup is OFF for this run: " + (s["disabled_reason"] or "restore did not finish") + "."
     if s["stalled"]:
-        return f"A Drive backup has been running for {s['running_s'] // 60} min - rclone may be stuck."
+        return f"A Drive backup has been running for {s['running_s'] // 60} min - the backup may be stuck."
     if s["consecutive_failures"] >= 2:
         return (f"Drive backup failed {s['consecutive_failures']} times in a row"
                 + (": " + s["last_error"][:160] if s["last_error"] else "") + ".")

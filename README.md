@@ -20,10 +20,13 @@ Container runs `keep_alive.py` (health, live stats and the PicoClaw route on por
 | `LLM_PROMPT_RESERVE_TOKENS` | no | tokens kept free for system prompt + tool definitions when capping the summarize percent, default `14000` |
 | `LLM_MAX_TOOL_ITERATIONS` | no | max tool calls per turn, default `100` (was 50) |
 | `LLM_EXTRA_BODY` | no | JSON object merged into every request to your API, e.g. `{"reasoning_effort":"high"}` (only if your API supports it) |
-| `RCLONE_CONFIG_BASE64` | no | Google Drive backup of PicoClaw state |
+| `TGBAK_URL` | no | tgstorage server URL (backup/restore). Fallback in `start.sh`: your Koyeb tgstorage URL |
+| `TGBAK_TOKEN` | no | tgstorage backup token (`bk_tok_...`, from the bot's `/newtoken`). Fallback in `start.sh` - set the env var and delete the fallback |
+| `TGBAK_NAME` | no | backup file name on the server, default `hermes-state.tar.gz` |
+| `TGBAK_WAIT_MIN` | no | how long a periodic backup waits until Telegram has the file, default `10` |
 
 `~/.picoclaw/config.json` is rebuilt from these on every boot and is **not**
-backed up to Drive (it contains secrets). Sessions/memory/workspace are.
+backed up (it contains secrets). Sessions/memory/workspace are.
 
 ## PicoClaw version is pinned
 The Dockerfile installs a fixed release (`ARG PICOCLAW_VERSION=v0.3.1`) from
@@ -110,51 +113,20 @@ On every boot a marked block is (re)written into `workspace/USER.md` telling the
 permissions, so stale "cron is restricted" notes in its memory stop making it refuse.
 Python packages persist via `PYTHONUSERBASE=~/.picow_clow/pyuser` (synced to Drive).
 
-## Drive backup status + "Backup now" button (`/memory`)
-The periodic Drive sync (every `BACKUP_INTERVAL` seconds, default 300) used to hide failures (`|| true`). Now every run is
-recorded by `backup_status.py` (`/tmp/backup_status.json`) and the **Drive backup** card on `/memory` shows:
-**last backup "X ago"** (green = ok, red = failed / overdue), how long it took, ok/failed counts since boot, a row of the last
-10 results, and the last rclone error. A red alert appears at the top after 2 failures in a row, when no backup succeeded for
-3 intervals, when one has been running > 1 h, or when sync is switched off (restore failed).
-**Backup now** (`POST /api/backup-now`) starts a backup within a second (it creates `/tmp/backup_now`, which the sync loop
-watches). It is protected by `UI_BASIC_AUTH` when that is set; a second click while one is queued/running does nothing.
-On shutdown the loop's running rclone is stopped before the final sync, so the two can no longer race.
+## Backup = tgstorage (Telegram), no more rclone / Google Drive
+`start.sh` saves `~/.picow_clow` + `~/.picoclaw` as **ONE tar.gz** (`hermes-state.tar.gz`, same excludes as before: `cache`, `audio_cache`, `image_cache`, `runtime`, `node_modules`, `__pycache__`, `.env`, `~/.picoclaw/config.json`, `.security.yml`, `*.log/*.pid/*.lock/*.sock`) with `tgbak backup`, through `tg_backup.py`.
+- **Skips when nothing changed** (fingerprint of names/sizes/mtimes), so the `BACKUP_INTERVAL` loop (default 300 s) does not upload the same archive again and again. The server keeps the last `TOKEN_KEEP` (30) versions.
+- Periodic backup waits up to `TGBAK_WAIT_MIN` until the file is on Telegram; the shutdown backup does not wait (`--no-wait`).
+- Needs free disk on the tgstorage server (backup lands on its disk first) and the token limit (`/setlimit`) must be bigger than the archive.
+- **Restore** takes the newest usable version (falls back to an older one if it cannot be served), SHA-256 is verified by `tgbak`, then it is unpacked into `$HOME`. "No backup yet" = fresh start (backups on); an unreachable server = **failed** restore (retry, then CLEAN start with backups OFF so the good backup is never replaced).
+- Python packages (`pyuser`) are inside the same archive, so the old `pyuser.tar.gz` special case is gone.
+- Tests: `python -m unittest tests.test_tg_backup` (fake tgstorage server, full backup -> restore cycle).
+
+## Backup status + "Backup now" button (`/memory`)
+Every run is recorded by `backup_status.py` (`/tmp/backup_status.json`); the **backup** card on `/memory` shows last backup "X ago", duration, ok/failed counts, the last 10 results and the last error. **Backup now** (`POST /api/backup-now`) creates `/tmp/backup_now`, which the loop watches.
 
 ## Live restore progress on the dashboard (`/memory`)
-While the Drive restore runs, the top of the `/memory` page shows a progress card: **percent, MB restored / total,
-MB remaining, speed, time left (ETA), files done / total** and the file being copied. `start.sh` runs the restore through
-`restore_progress.py`, which first measures the backup size (`rclone size`, same excludes as the sync) and then reads
-rclone's JSON stats once a second, so the percentage and ETA are real. Stages shown: scanning -> restoring -> (re-installing
-packages) -> ready; a failed attempt shows the error text and "retrying"; a stuck restore (no update for 30 s) is flagged;
-a CLEAN-history start leaves a warning on the dashboard. The same numbers are in `/api/stats` -> `startup.restore`.
-If the size scan fails the card still works but says `~` (approximate) and shows no ETA. `RESTORE_SIZE_TIMEOUT` (default 180 s)
-limits the scan; `RESTORE_PROGRESS_FILE` (default `/tmp/restore_progress.json`) is the state file.
-
-### Restore speed
-Restore uses `--transfers 8 --checkers 16` (rclone default is 4 / 8). If your rclone config has **your own Google `client_id`**
-(recommended), it also uses `--drive-pacer-min-sleep 10ms --drive-pacer-burst 200` (default pacer = ~10 requests/s, the main
-bottleneck for many small files). Env overrides: `RESTORE_TRANSFERS`, `RESTORE_CHECKERS`, `RESTORE_EXTRA_FLAGS` (e.g. `--tpslimit 8`).
-If the container runs out of RAM during restore lower `RESTORE_TRANSFERS` (e.g. 4). If the log shows `rateLimitExceeded`, lower it
-or set `RESTORE_EXTRA_FLAGS="--tpslimit 8"`.
-
-**How to check you use your own Google client:** the boot log prints one of
-`[rclone] own Google client_id + client_secret found -> fast Drive mode ON` or
-`[rclone] NO own client_id ... shared Google client (slow)`. In `rclone.conf` the `[gdrive]` section must contain
-`client_id = ....apps.googleusercontent.com` and `client_secret = ...` (a token alone is not enough). To create them:
-Google Cloud Console -> new project -> enable "Google Drive API" -> OAuth consent screen -> Credentials -> OAuth client ID
-(type "Desktop app"), then run `rclone config` on your PC with that id/secret, and put the new `rclone.conf` into
-`RCLONE_CONFIG_BASE64` (`base64 -w0 rclone.conf`). Set the consent screen to "In production", otherwise the token expires after 7 days.
-
-### Python packages are stored as ONE archive (much faster restore)
-`~/.picow_clow/pyuser` (everything installed with `pip`) is thousands of tiny files; Google Drive copies roughly 1 small file per
-second, so restoring them one by one can take hours. They are now packed into `archives/pyuser.tar.gz` on Drive and the folder
-itself is excluded from the file-by-file sync; at boot the archive is downloaded (1 file) and unpacked locally in seconds.
-- The archive is (re)built by the periodic 5-minute sync only when packages changed (low priority, in the background).
-  The initial and the shutdown sync never repack, so they stay fast; packages installed in the last <5 min before a shutdown
-  are covered by `installed/pip.list` (pip wrapper) or are picked up by the next periodic sync.
-- Migration: while no archive exists on Drive the old file-by-file restore is used (one time, slow). After the first
-  periodic sync the archive exists and every later restore is fast.
-- Side effect: packages with a folder named `cache`/`runtime` are no longer damaged (the sync excludes those names anywhere).
+`tg_backup.py restore` writes percent / MB / speed / ETA into the same state file (`RESTORE_PROGRESS_FILE`, default `/tmp/restore_progress.json`) that the `/memory` card reads. (`restore_progress.py` keeps its old rclone mode, but `start.sh` no longer uses it except for stage messages.)
 
 ## Restart / restore notifications
 On every boot `start.sh` messages every numeric id in `TELEGRAM_ALLOW_FROM` (you must have pressed
@@ -404,7 +376,7 @@ and once more at shutdown (15 s budget).
   `PYTHONUSERBASE`, PATH; the shell is started by a process that began before start.sh's own exports).
 * **Not captured, on purpose** (they belong to the image; an old copy must never overwrite a newer image): `/app` (code comes from
   GitHub - change it in the repo), `/usr` except `/usr/local`, `/bin /sbin /lib*`, `/etc`, `/var` except `/var/www /var/opt /var/local`,
-  `/proc /sys /dev /run /tmp`, caches (`.cache`, `__pycache__`, `~/.npm/_cacache`), `~/.config/rclone`, `/usr/local/bin/{picoclaw,tailscale,tailscaled}`.
+  `/proc /sys /dev /run /tmp`, caches (`.cache`, `__pycache__`, `~/.npm/_cacache`), `~/.config/rclone, ~/.config/tgbak.json`, `/usr/local/bin/{picoclaw,tailscale,tailscaled}`.
   Need one of them? `PERSIST_PATHS="/etc/nginx /app/data"`.
 * **Deleted files stay deleted**; the archive is rebuilt from the current state. Files on a separate volume/mount are skipped (a volume persists by itself).
 * **Safety**: if the restore did not finish, or the archive cannot be read, nothing is uploaded that run (the good copy on Drive is never overwritten).
