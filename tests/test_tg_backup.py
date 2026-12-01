@@ -95,9 +95,10 @@ class TgBackupTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.srv.shutdown()
 
-    def run_helper(self, home, *args, token=TOKEN):
+    def run_helper(self, home, *args, token=TOKEN, extra=None):
         env = dict(os.environ, HOME=home, TGBAK_URL=self.url, TGBAK_TOKEN=token, TGBAK_TMP=os.path.join(home, "tmpx"),
                    TGBAK_BIN=os.path.join(ROOT, "tgbak.py"), RESTORE_PROGRESS_FILE=os.path.join(home, "rp.json"))
+        env.update(extra or {})
         return subprocess.run([sys.executable, os.path.join(ROOT, "tg_backup.py"), *args], env=env,
                               capture_output=True, text=True, timeout=120)
 
@@ -107,12 +108,10 @@ class TgBackupTests(unittest.TestCase):
         with open(p, "w") as fh:
             fh.write(data)
 
-    def test_full_cycle(self):
-        Fake.backups.clear()
-        home = tempfile.mkdtemp()
-        r = self.run_helper(home, "restore")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)             # nothing stored yet = fresh start
+    def names(self):
+        return [b["filename"] for b in Fake.backups]
 
+    def seed(self, home):
         self.w(home, ".picow_clow/history/a.txt", "hello")
         self.w(home, ".picow_clow/pyuser/lib/m.py", "print(1)")
         self.w(home, ".picoclaw/workspace/mem.md", "memory")
@@ -121,18 +120,32 @@ class TgBackupTests(unittest.TestCase):
         self.w(home, ".picoclaw/gateway.log", "log")
         self.w(home, ".picow_clow/cache/big.bin", "cache")
         self.w(home, ".picow_clow/.env", "SECRET")
+
+    def test_full_cycle_uploads_only_changed_parts(self):
+        Fake.backups.clear()
+        home = tempfile.mkdtemp()
+        r = self.run_helper(home, "restore")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)             # nothing stored yet = fresh start
+
+        self.seed(home)
         r = self.run_helper(home, "pack", "full")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(len(Fake.backups), 1)
+        first = len(Fake.backups)
+        self.assertGreater(first, 2)                                       # several parts + manifest
+        self.assertTrue(any(n.endswith("manifest.json") for n in self.names()))
 
         r = self.run_helper(home, "pack", "full")                          # nothing changed -> no second upload
         self.assertEqual(r.returncode, 0)
         self.assertIn("unchanged", r.stdout)
-        self.assertEqual(len(Fake.backups), 1)
+        self.assertEqual(len(Fake.backups), first)
 
-        self.w(home, ".picow_clow/history/a.txt", "hello world")           # change -> new version
+        self.w(home, ".picow_clow/history/a.txt", "hello world")           # ONE part changed -> that part + manifest only
         self.assertEqual(self.run_helper(home, "pack", "quick").returncode, 0)
-        self.assertEqual(len(Fake.backups), 2)
+        self.assertEqual(len(Fake.backups), first + 2)
+        new = self.names()[first:]
+        self.assertTrue(any("part-" in n and "history" in n for n in new), new)
+        self.assertTrue(any(n.endswith("manifest.json") for n in new), new)
+        self.assertFalse(any("pyuser" in n for n in new), new)             # the python packages were NOT sent again
 
         home2 = tempfile.mkdtemp()                                         # brand-new container
         r = self.run_helper(home2, "restore")
@@ -145,9 +158,70 @@ class TgBackupTests(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(home2, gone)), gone)
         st = json.load(open(os.path.join(home2, "rp.json")))
         self.assertEqual((st["stage"], st["percent"]), ("restored", 100.0))
+        n = len(Fake.backups)
         r = self.run_helper(home2, "pack", "full")                         # restored state == backup -> nothing to upload
         self.assertIn("unchanged", r.stdout)
-        self.assertEqual(len(Fake.backups), 2)
+        self.assertEqual(len(Fake.backups), n)
+
+    def test_big_folders_are_split_into_smaller_parts(self):
+        Fake.backups.clear()
+        home = tempfile.mkdtemp()
+        self.seed(home)
+        extra = {"TGBAK_SPLIT_MB": "0.000001"}                             # everything counts as "big"
+        self.assertEqual(self.run_helper(home, "pack", "quick", extra=extra).returncode, 0)
+        self.assertTrue(any("pyuser" in n and "lib" in n for n in self.names()), self.names())
+        n = len(Fake.backups)
+        self.w(home, ".picow_clow/pyuser/lib/m.py", "print(22)")
+        self.assertEqual(self.run_helper(home, "pack", "quick", extra=extra).returncode, 0)
+        self.assertEqual(len(Fake.backups), n + 2)
+        home2 = tempfile.mkdtemp()
+        self.assertEqual(self.run_helper(home2, "restore").returncode, 0)
+        self.assertEqual(open(os.path.join(home2, ".picow_clow/pyuser/lib/m.py")).read(), "print(22)")
+
+    def test_part_missing_on_server_is_uploaded_again(self):
+        Fake.backups.clear()
+        home = tempfile.mkdtemp()
+        self.seed(home)
+        self.assertEqual(self.run_helper(home, "pack", "quick").returncode, 0)
+        Fake.backups[:] = [b for b in Fake.backups if "history" not in b["filename"]]   # server lost it
+        n = len(Fake.backups)
+        r = self.run_helper(home, "pack", "quick")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("missing on the server", r.stdout)
+        self.assertEqual(len(Fake.backups), n + 2)                         # the part + the manifest
+
+    def test_deleted_folder_is_not_restored(self):
+        Fake.backups.clear()
+        home = tempfile.mkdtemp()
+        self.seed(home)
+        self.assertEqual(self.run_helper(home, "pack", "quick").returncode, 0)
+        import shutil
+        shutil.rmtree(os.path.join(home, ".picow_clow/history"))
+        self.assertEqual(self.run_helper(home, "pack", "quick").returncode, 0)
+        home2 = tempfile.mkdtemp()
+        self.assertEqual(self.run_helper(home2, "restore").returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(home2, ".picow_clow/history")))
+        self.assertTrue(os.path.exists(os.path.join(home2, ".picoclaw/workspace/mem.md")))
+
+    def test_old_single_file_backup_is_still_restored_and_migrated(self):
+        import io, tarfile
+        Fake.backups.clear()
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            data = b"old history"
+            ti = tarfile.TarInfo(".picow_clow/history/old.txt"); ti.size = len(data)
+            tar.addfile(ti, io.BytesIO(data))
+        raw = buf.getvalue()
+        Fake.backups.append({"filename": "20250101_000000_hermes-state.tar.gz", "data": raw, "sha": hashlib.sha256(raw).hexdigest()})
+        home = tempfile.mkdtemp()
+        r = self.run_helper(home, "restore")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(open(os.path.join(home, ".picow_clow/history/old.txt")).read(), "old history")
+        self.assertEqual(self.run_helper(home, "pack", "quick").returncode, 0)   # migration: parts + manifest now exist
+        self.assertTrue(any(n.endswith("manifest.json") for n in self.names()))
+        home2 = tempfile.mkdtemp()
+        self.assertEqual(self.run_helper(home2, "restore").returncode, 0)
+        self.assertEqual(open(os.path.join(home2, ".picow_clow/history/old.txt")).read(), "old history")
 
     def test_wrong_token_fails(self):
         home = tempfile.mkdtemp()

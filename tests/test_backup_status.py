@@ -56,7 +56,7 @@ class StatusModuleTests(unittest.TestCase):
 
     def test_overdue_when_no_good_backup_for_three_intervals(self):
         bs.mark_done("full", True, 5, path=self.f, now=1000)
-        s = bs.summary(now=1000 + 3 * 300 + 10, path=self.f, trigger=self.trig)
+        s = bs.summary(now=1000 + 3 * 28800 + 10, path=self.f, trigger=self.trig)
         self.assertTrue(s["overdue"])
         self.assertIn("No successful Drive backup", s["alert"])
 
@@ -105,7 +105,7 @@ class StartShSyncTests(unittest.TestCase):
             fh.write("import sys\nif %d:\n    print('ERROR: boom'); sys.exit(%d)\n" % (fake_rc or 0, fake_rc or 0))
         with open(os.path.join(ROOT, "start.sh"), encoding="utf-8") as fh:
             sh = fh.read()
-        start = sh.index('BACKUP_INTERVAL="${BACKUP_INTERVAL:-300}"')
+        start = sh.index('BACKUP_INTERVAL="${BACKUP_INTERVAL:-28800}"')
         end = sh.index("\necho \">> Initial backup to tgstorage...\"")
         func = (sh[start:end].replace("/app/backup_status.py", os.path.join(ROOT, "backup_status.py"))
                 .replace("/app/tg_backup.py", fake))
