@@ -263,7 +263,7 @@ curl -s "http://localhost:${PORT:-10000}/startup-ready" || true
 # 4. Background Sync Loop
 # Every run is recorded by backup_status.py (start / result / duration / error): the /memory dashboard shows
 # "last backup ... ago", a failing backup raises a red alert, and its "Backup now" button creates $BACKUP_TRIGGER.
-BACKUP_INTERVAL="${BACKUP_INTERVAL:-300}"
+BACKUP_INTERVAL="${BACKUP_INTERVAL:-28800}"   # 8 h; "Backup now" button / terminal+file-manager changes still start one at once
 BACKUP_TRIGGER="${BACKUP_TRIGGER_FILE:-/tmp/backup_now}"
 bstatus() { python3 /app/backup_status.py "$@" >/dev/null 2>&1 || true; }
 

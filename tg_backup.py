@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
 """tg_backup.py - backup / restore of the Hermes state through tgstorage (Telegram) with the `tgbak` client.
 
-Replaces the old rclone + Google Drive sync. What is saved: ~/.picow_clow and ~/.picoclaw, packed into ONE
-tar.gz (thousands of small files = one upload) and sent with `tgbak backup`. The server keeps the last TOKEN_KEEP
-versions; restore always takes the newest usable one.
+PART-WISE backup: ~/.picow_clow and ~/.picoclaw are cut into small independent PARTS (one per sub-folder; a folder
+bigger than TGBAK_SPLIT_MB is cut again, up to TGBAK_SPLIT_DEPTH path levels). Every part has its own fingerprint, so a
+run uploads ONLY the parts that changed since the last upload - a new chat message re-uploads the small history part,
+not the python packages or the system archive. A tiny manifest (hermes-state.manifest.json) lists the parts that make
+up the current state; it is uploaded last and is the commit point.
 
-  tg_backup.py pack    [full|quick]   build the archive and upload it (skipped when nothing changed since the last
-                                      backup / restore; quick = do not wait until Telegram has the file)
+  tg_backup.py pack    [full|quick]   upload every changed part (+ manifest). Nothing changed = nothing uploaded.
+                                      Parts that are missing / LOST on the server are uploaded again (self-healing).
+                                      quick = do not wait until Telegram has the files
   tg_backup.py restore [--attempt N --attempts M]
-                                      download the newest backup (SHA-256 verified by tgbak) and unpack it into $HOME;
-                                      live progress goes to the same state file the /memory dashboard already reads
+                                      newest manifest -> newest version of every part (SHA-256 verified by tgbak) ->
+                                      unpacked into $HOME. An old single-file backup (hermes-state.tar.gz, made by the
+                                      previous version of this script) is still restored; the first pack then migrates it.
 
-Env: TGBAK_URL, TGBAK_TOKEN (required)   TGBAK_NAME (hermes-state.tar.gz)   TGBAK_TMP (/tmp/tgbak)
-     TGBAK_WAIT_MIN (10: how long a periodic backup waits for the Telegram copy)   TGBAK_FORCE=1 (never skip)
+Env: TGBAK_URL, TGBAK_TOKEN (required)   TGBAK_NAME (hermes-state.tar.gz; its stem is the prefix of every part)
+     TGBAK_TMP (/tmp/tgbak)   TGBAK_WAIT_MIN (10: how long a periodic backup waits for the Telegram copies)
+     TGBAK_SPLIT_MB (10)  TGBAK_SPLIT_DEPTH (3)   TGBAK_FORCE=1 (upload every part again)
 Exit codes: pack 0 ok / unchanged, 1 failed.   restore 0 ok, 3 no backup exists yet (fresh start), 2 failed.
 """
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import signal
@@ -35,7 +41,11 @@ HOME = os.path.expanduser("~").rstrip("/") or "/root"
 ROOTS = (".picow_clow", ".picoclaw")
 TMP = os.environ.get("TGBAK_TMP", "/tmp/tgbak")
 NAME = os.environ.get("TGBAK_NAME", "hermes-state.tar.gz")
-FP_FILE = os.path.join(TMP, "last.fp")
+PREFIX = NAME[:-len(".tar.gz")] if NAME.endswith(".tar.gz") else NAME
+MANIFEST = PREFIX + ".manifest.json"
+STATE_FILE = os.path.join(TMP, "parts.json")
+SPLIT_BYTES = int(float(os.environ.get("TGBAK_SPLIT_MB", "10") or 10) * 1048576)
+SPLIT_DEPTH = int(os.environ.get("TGBAK_SPLIT_DEPTH", "3") or 3)
 TGBAK = os.environ.get("TGBAK_BIN") or shutil.which("tgbak") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "tgbak.py")
 
 # same rules the old rclone sync used
@@ -119,27 +129,91 @@ def entries():
     return out
 
 
-def fingerprint(items=None):
+def fingerprint(items):
     h = hashlib.md5()
-    for _p, arc, st in (items if items is not None else entries()):
+    for _p, arc, st in items:
         if stat.S_ISDIR(st.st_mode):
             continue
         h.update(f"{arc}\0{st.st_size}\0{int(st.st_mtime)}\n".encode("utf-8", "surrogateescape"))
     return h.hexdigest()
 
 
-def read_fp():
+# ───────────────────────────────────────────────────────── parts
+def part_id(key):
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", key).strip("_.")[:50] or "root"
+    return safe + "-" + hashlib.md5(key.encode("utf-8", "surrogateescape")).hexdigest()[:6]
+
+
+def part_filename(pid):
+    return f"{PREFIX}.part-{pid}.tar.gz"
+
+
+def _key_of(arc, split, isdir):
+    """which part does this entry belong to? A split folder keeps its own entry and its direct files in '<dir>/*';
+    every other sub-folder is one part of its own."""
+    if arc in split:
+        return arc + "/*"
+    segs = arc.split("/")
+    for i in range(len(segs) - 1, 0, -1):
+        base = "/".join(segs[:i])
+        if base in split:
+            if i + 1 == len(segs) and arc not in isdir:
+                return base + "/*"
+            return "/".join(segs[:i + 1])
+    return arc
+
+
+def group_entries(items):
+    """-> {part_id: {"key", "items", "fp"}}"""
+    isdir, size = set(), {}
+    for _p, arc, st in items:
+        if stat.S_ISDIR(st.st_mode):
+            isdir.add(arc)
+        elif stat.S_ISREG(st.st_mode):
+            segs = arc.split("/")
+            for i in range(1, len(segs)):
+                k = "/".join(segs[:i])
+                size[k] = size.get(k, 0) + st.st_size
+    split = {r for r in ROOTS if r in isdir}
+    for d in sorted(isdir, key=lambda x: x.count("/")):          # parents before children
+        parent = d.rsplit("/", 1)[0] if "/" in d else None
+        if parent in split and d.count("/") + 1 <= SPLIT_DEPTH and size.get(d, 0) > SPLIT_BYTES:
+            split.add(d)
+    groups = {}
+    for p, arc, st in items:
+        key = _key_of(arc, split, isdir)
+        g = groups.setdefault(part_id(key), {"key": key, "items": []})
+        g["items"].append((p, arc, st))
+    for g in groups.values():
+        g["fp"] = fingerprint(g["items"])
+    return groups
+
+
+def manifest_core(groups):
+    return {pid: {"key": g["key"], "fp": g["fp"]} for pid, g in groups.items()}
+
+
+def core_hash(core):
+    return hashlib.md5(json.dumps(core, sort_keys=True).encode()).hexdigest()
+
+
+def load_state():
     try:
-        with open(FP_FILE, encoding="utf-8") as fh:
-            return fh.read().strip()
-    except OSError:
-        return ""
+        with open(STATE_FILE, encoding="utf-8") as fh:
+            d = json.load(fh)
+        if isinstance(d, dict) and isinstance(d.get("parts"), dict):
+            return d
+    except (OSError, ValueError):
+        pass
+    return {"parts": {}, "manifest": ""}
 
 
-def write_fp(fp):
+def save_state(state):
     os.makedirs(TMP, exist_ok=True)
-    with open(FP_FILE, "w", encoding="utf-8") as fh:
-        fh.write(fp)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, STATE_FILE)
 
 
 def fmt(n):
@@ -159,7 +233,32 @@ def _term(*_):
     sys.exit(143)
 
 
-# ───────────────────────────────────────────────────────── pack (backup)
+def _rm(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+# ───────────────────────────────────────────────────────── server helpers
+def api_list(url, tok):
+    r = urllib.request.Request(url + "/hapi/rclone/list", headers={"Authorization": "Bearer " + tok})
+    with urllib.request.urlopen(r, timeout=60) as resp:
+        return json.load(resp)
+
+
+def newest(backups, filename):
+    """newest usable (not lost) server entry whose name ends with `filename` (the server may prefix a timestamp)."""
+    for b in backups:                      # the server lists newest first
+        if b["filename"].endswith(filename) and not b.get("lost"):
+            return b
+    return None
+
+
+def versions(backups, filename):
+    return [b for b in backups if b["filename"].endswith(filename) and not b.get("lost")]
+
+
 def run_tgbak_logged(args, every=30.0):
     """Run tgbak; its \\r progress is shown at most every `every` seconds so the deploy log stays readable."""
     proc = subprocess.Popen(tgbak_cmd(*args), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -195,61 +294,115 @@ def run_tgbak_logged(args, every=30.0):
     return rc
 
 
+# ───────────────────────────────────────────────────────── pack (backup)
+def _wait_on_telegram(url, tok, names, minutes):
+    """Wait until the newest copy of every uploaded file is on Telegram (the server's disk is only temporary)."""
+    deadline = time.time() + minutes * 60
+    while time.time() < deadline:
+        time.sleep(5)
+        try:
+            backups = api_list(url, tok).get("backups", [])
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+        pending = []
+        for n in names:
+            b = newest(backups, n)
+            if b is None:
+                if any(x["filename"].endswith(n) and x.get("lost") for x in backups):
+                    log(f"ERROR: the server lost {n} before it reached Telegram - it is uploaded again on the next run")
+                    return False
+                pending.append(n)
+            elif not b.get("on_telegram"):
+                pending.append(n)
+        if not pending:
+            log(f">> [tg_backup] safely stored on Telegram ({len(names)} file(s))")
+            return True
+    log("⏳ still syncing to Telegram (see `tgbak list`) - it stays safe on the server in the meantime")
+    return False
+
+
 def cmd_pack(mode="full"):
-    cfg()
+    url, tok = cfg()
     signal.signal(signal.SIGTERM, _term)
     items = entries()
-    fp = fingerprint(items)
+    groups = group_entries(items)
+    core = manifest_core(groups)
+    mhash = core_hash(core)
+    state = load_state()
     force = os.environ.get("TGBAK_FORCE", "0") == "1"
-    if not force and fp == read_fp():
+
+    try:                                   # what the server really has: a part that is gone (rotated out / lost) is uploaded again
+        remote = api_list(url, tok).get("backups", [])
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        log(f"WARNING: cannot list the server ({e}) - going by the local record only")
+        remote = None
+
+    todo = []
+    for pid in sorted(groups):
+        if force or state["parts"].get(pid) != groups[pid]["fp"]:
+            todo.append(pid)
+        elif remote is not None and newest(remote, part_filename(pid)) is None:
+            log(f">> [tg_backup] part {groups[pid]['key']} is missing on the server - uploading it again")
+            todo.append(pid)
+    manifest_due = bool(force or todo or state.get("manifest") != mhash
+                        or (remote is not None and newest(remote, MANIFEST) is None))
+    if not todo and not manifest_due:
         log(">> [tg_backup] unchanged since the last backup - nothing to upload")
         return 0
+
     os.makedirs(TMP, exist_ok=True)
-    tmp = os.path.join(TMP, NAME)
     try:
         os.nice(10)
     except OSError:
         pass
     t0 = time.time()
-    log(f">> [tg_backup] packing {len(items)} entries...")
-    try:
-        with tarfile.open(tmp, "w:gz", compresslevel=1) as tar:
-            for path, arc, _st in items:
-                tar.add(path, arcname=arc, recursive=False)
-    except (OSError, tarfile.TarError) as e:       # a file changed / vanished while it was read: try again next round
-        log(f"ERROR: packing failed ({e}) - will retry on the next run")
+    log(f">> [tg_backup] {len(todo)} of {len(groups)} part(s) changed - uploading only those")
+    uploaded, failed = [], 0
+    for pid in todo:
+        g, fname = groups[pid], part_filename(pid)
+        tmp = os.path.join(TMP, fname)
+        try:
+            with tarfile.open(tmp, "w:gz", compresslevel=1) as tar:
+                for path, arc, _st in g["items"]:
+                    tar.add(path, arcname=arc, recursive=False)
+        except (OSError, tarfile.TarError) as e:   # a file changed / vanished while it was read: try again next round
+            log(f"ERROR: packing {g['key']} failed ({e}) - will retry on the next run")
+            _rm(tmp)
+            failed += 1
+            continue
+        log(f">> [tg_backup] {g['key']}: {len(g['items'])} entries, {fmt(os.path.getsize(tmp))} -> tgstorage")
+        rc = run_tgbak_logged(["backup", tmp, "--name", fname, "--no-wait"])
         _rm(tmp)
+        if rc != 0:
+            log(f"ERROR: tgbak backup of {g['key']} failed (exit {rc})")
+            failed += 1
+            continue
+        state["parts"][pid] = g["fp"]
+        save_state(state)
+        uploaded.append(fname)
+    if failed:                             # no new manifest: the old one still points at a complete older state
+        log(f"ERROR: {failed} part(s) failed - the manifest is not updated, they are retried on the next run")
         return 1
-    size = os.path.getsize(tmp)
-    log(f">> [tg_backup] archive {fmt(size)} ({time.time() - t0:.0f}s) - uploading to tgstorage...")
-    args = ["backup", tmp, "--name", NAME]
-    if mode == "quick":
-        args.append("--no-wait")
-    else:
-        args += ["--wait-min", os.environ.get("TGBAK_WAIT_MIN", "10")]
-    rc = run_tgbak_logged(args)
-    _rm(tmp)
+
+    mfile = os.path.join(TMP, MANIFEST)
+    with open(mfile, "w", encoding="utf-8") as fh:
+        json.dump({"version": 2, "created": int(time.time()), "parts": core}, fh)
+    rc = run_tgbak_logged(["backup", mfile, "--name", MANIFEST, "--no-wait"])
+    _rm(mfile)
     if rc != 0:
-        log(f"ERROR: tgbak backup failed (exit {rc})")
+        log(f"ERROR: tgbak backup of the manifest failed (exit {rc})")
         return 1
-    write_fp(fp)
+    uploaded.append(MANIFEST)
+    state["parts"] = {k: v for k, v in state["parts"].items() if k in groups}
+    state["manifest"] = mhash
+    save_state(state)
+    log(f">> [tg_backup] done in {time.time() - t0:.0f}s")
+    if mode != "quick":
+        _wait_on_telegram(url, tok, uploaded, float(os.environ.get("TGBAK_WAIT_MIN", "10") or 10))
     return 0
 
 
-def _rm(path):
-    try:
-        os.remove(path)
-    except OSError:
-        pass
-
-
 # ───────────────────────────────────────────────────────── restore
-def api_list(url, tok):
-    r = urllib.request.Request(url + "/hapi/rclone/list", headers={"Authorization": "Bearer " + tok})
-    with urllib.request.urlopen(r, timeout=60) as resp:
-        return json.load(resp)
-
-
 def progress(**fields):
     """Feed the /memory dashboard (same state file restore_progress.py used for rclone)."""
     try:
@@ -280,6 +433,156 @@ def safe_extract(archive, on_progress):
     return total
 
 
+def _public(base):
+    return {k: v for k, v in base.items() if k != "error"}
+
+
+def _download(b, out, offset, grand, base, t0):
+    """tgbak restore of server entry `b` into `out`, with live progress (bytes of ALL parts: offset + this file)."""
+    state = {"stop": False}
+    part = out + ".part"
+    size = int(b["size"])
+
+    def watch():
+        samples = []
+        while not state["stop"]:
+            try:
+                done = os.path.getsize(part)
+            except OSError:
+                done = 0
+            done_all = offset + min(done, size)
+            now = time.time()
+            samples.append((now, done_all))
+            samples[:] = [s for s in samples if now - s[0] <= 20]
+            speed = 0.0
+            if len(samples) > 1 and samples[-1][0] - samples[0][0] >= 3:
+                speed = max(0.0, (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]))
+            eta = int((grand - done_all) / speed) if speed > 0 else None
+            progress(stage="restoring", message="Restoring from tgstorage (Telegram)",
+                     percent=round(100.0 * min(done_all, grand) / max(1, grand), 1),
+                     bytes_done=int(done_all), bytes_total=grand, speed_bps=int(speed), eta_seconds=eta,
+                     elapsed_seconds=int(now - t0), estimated=False, **_public(base), error="")
+            time.sleep(1)
+
+    _rm(out)
+    _rm(part)
+    th = threading.Thread(target=watch, daemon=True)
+    th.start()
+    rc = run_tgbak_logged(["restore", b["filename"], "-o", out])
+    state["stop"] = True
+    th.join(3)
+    return rc
+
+
+def _fail(base, attempt, msg):
+    log(f"ERROR: restore failed: {msg}")
+    progress(stage="failed", message=f"Restore failed (attempt {attempt})", error=msg[:300], **_public(base))
+    return 2
+
+
+def restore_parts(manifests, backups, base, attempt):
+    os.makedirs(TMP, exist_ok=True)
+    man, mfile = None, os.path.join(TMP, "manifest.json")
+    for b in manifests[:3]:                # newest first; an unreadable manifest -> try the previous one
+        _rm(mfile)
+        if run_tgbak_logged(["restore", b["filename"], "-o", mfile]) == 0:
+            try:
+                with open(mfile, encoding="utf-8") as fh:
+                    d = json.load(fh)
+                if isinstance(d.get("parts"), dict):
+                    man = d
+                    break
+            except (OSError, ValueError):
+                pass
+        log(f"WARNING: manifest {b['filename']} could not be read - trying an older one")
+    _rm(mfile)
+    if man is None:
+        return _fail(base, attempt, "no readable manifest")
+
+    parts = man["parts"]
+    plan, missing = [], []
+    for pid in sorted(parts):
+        vs = versions(backups, part_filename(pid))
+        if vs:
+            plan.append((pid, vs))
+        else:
+            missing.append(parts[pid].get("key", pid))
+    for k in missing:
+        log(f"WARNING: part {k} is no longer on the server - it is skipped (everything else is restored)")
+    grand = sum(int(vs[0]["size"]) for _pid, vs in plan)
+    base = dict(base, files_total=len(plan))
+    t0 = time.time()
+    log(f">> [tg_backup] restoring {len(plan)} part(s) ({fmt(grand)})")
+    out = os.path.join(TMP, "restore.tar.gz")
+    done_bytes, restored, last_err = 0, [], ""
+    for n, (pid, vs) in enumerate(plan, 1):
+        ok = False
+        for b in vs[:3]:                   # newest first; fall back to an older version of THIS part
+            rc = _download(b, out, done_bytes, grand, dict(base, files_done=n - 1), t0)
+            if rc != 0 or not os.path.isfile(out):
+                last_err = f"tgbak restore exit {rc} for {b['filename']}"
+                log(f"WARNING: {last_err} - trying an older version")
+                continue
+            try:
+                safe_extract(out, lambda i, t: None)
+            except (OSError, tarfile.TarError, EOFError) as e:
+                last_err = f"unpack failed for {b['filename']}: {e}"
+                log(f"WARNING: {last_err} - trying an older version")
+                _rm(out)
+                continue
+            _rm(out)
+            ok = True
+            done_bytes += int(b["size"])
+            break
+        if not ok:                         # a part that exists but cannot be served = a failed restore (never a silent gap)
+            return _fail(base, attempt, last_err or f"cannot restore part {parts[pid].get('key', pid)}")
+        restored.append(pid)
+        progress(stage="restoring", message=f"Unpacked {n}/{len(plan)} parts", percent=round(100.0 * done_bytes / max(1, grand), 1),
+                 bytes_done=done_bytes, bytes_total=grand, speed_bps=0, eta_seconds=0, **_public(dict(base, files_done=n)), error="")
+
+    groups = group_entries(entries())       # restored state == backup: the first periodic run has nothing to upload
+    st = {"parts": {pid: groups[pid]["fp"] for pid in restored if pid in groups}, "manifest": ""}
+    if not missing and manifest_core(groups) == parts:
+        st["manifest"] = core_hash(parts)
+    save_state(st)
+    progress(stage="restored", message="Restore complete", percent=100.0, **_public(dict(base, files_done=len(plan))), error="")
+    log(f">> [tg_backup] restore OK ({len(plan)} part(s), {time.time() - t0:.0f}s)")
+    return 0
+
+
+def restore_legacy(cands, base, attempt):
+    """the old format: ONE hermes-state.tar.gz. The first pack after this uploads every part (migration)."""
+    os.makedirs(TMP, exist_ok=True)
+    out = os.path.join(TMP, "restore.tar.gz")
+    last_err = ""
+    for b in cands[:5]:
+        total = int(b["size"])
+        log(f">> [tg_backup] restoring {b['filename']} ({fmt(total)}, {b['parts']} part(s)) - old single-file backup")
+        t0 = time.time()
+        rc = _download(b, out, 0, total, base, t0)
+        if rc != 0 or not os.path.isfile(out):
+            last_err = f"tgbak restore exit {rc} for {b['filename']}"
+            log(f"WARNING: {last_err} - trying an older backup")
+            continue
+        progress(stage="restoring", message="Unpacking...", percent=100.0, bytes_done=total, bytes_total=total,
+                 speed_bps=0, eta_seconds=0, **_public(base), error="")
+        try:
+            n = safe_extract(out, lambda i, t: progress(stage="restoring", message=f"Unpacking {i}/{t} files...", percent=100.0,
+                                                         bytes_done=total, bytes_total=total, speed_bps=0, eta_seconds=0,
+                                                         **_public(dict(base, files_done=i, files_total=t)), error=""))
+        except (OSError, tarfile.TarError, EOFError) as e:
+            last_err = f"unpack failed: {e}"
+            log(f"WARNING: {last_err} - trying an older backup")
+            _rm(out)
+            continue
+        _rm(out)
+        save_state({"parts": {}, "manifest": ""})
+        progress(stage="restored", message="Restore complete", percent=100.0, **_public(base), error="")
+        log(f">> [tg_backup] restore OK ({n} entries, {time.time() - t0:.0f}s)")
+        return 0
+    return _fail(base, attempt, last_err)
+
+
 def cmd_restore(attempt=1, attempts=0):
     url, tok = cfg()
     signal.signal(signal.SIGTERM, _term)
@@ -290,74 +593,22 @@ def cmd_restore(attempt=1, attempts=0):
         data = api_list(url, tok)
     except (urllib.error.URLError, OSError, ValueError) as e:
         log(f"ERROR: cannot reach tgstorage: {e}")
-        progress(stage="failed", message=f"Restore failed (attempt {attempt})", error=str(e)[:300], **{k: v for k, v in base.items() if k != "error"})
+        progress(stage="failed", message=f"Restore failed (attempt {attempt})", error=str(e)[:300], **_public(base))
         return 2
     if not data.get("ok"):
         log(f"ERROR: tgstorage said: {data}")
-        progress(stage="failed", message=f"Restore failed (attempt {attempt})", error=str(data)[:300], **{k: v for k, v in base.items() if k != "error"})
+        progress(stage="failed", message=f"Restore failed (attempt {attempt})", error=str(data)[:300], **_public(base))
         return 2
-    cands = [b for b in data.get("backups", []) if b["filename"].endswith(NAME) and not b.get("lost")]
-    if not cands:
-        log(">> [tg_backup] no backup exists yet - fresh start")
-        progress(stage="no_restore", message="No backup yet - fresh state", **base)
-        return 3
-
-    os.makedirs(TMP, exist_ok=True)
-    out = os.path.join(TMP, "restore.tar.gz")
-    last_err = ""
-    for b in cands[:5]:                    # newest first; fall back to an older one if this one cannot be served
-        _rm(out); _rm(out + ".part")
-        total = int(b["size"])
-        log(f">> [tg_backup] restoring {b['filename']} ({fmt(total)}, {b['parts']} part(s))")
-        state = {"stop": False}
-        t0 = time.time()
-
-        def watch():
-            samples = []
-            while not state["stop"]:
-                try:
-                    done = os.path.getsize(out + ".part")
-                except OSError:
-                    done = 0
-                now = time.time()
-                samples.append((now, done))
-                samples[:] = [s for s in samples if now - s[0] <= 20]
-                speed = 0.0
-                if len(samples) > 1 and samples[-1][0] - samples[0][0] >= 3:
-                    speed = max(0.0, (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]))
-                eta = int((total - done) / speed) if speed > 0 else None
-                progress(stage="restoring", message="Restoring from tgstorage (Telegram)", percent=round(100.0 * min(done, total) / max(1, total), 1),
-                         bytes_done=int(done), bytes_total=total, speed_bps=int(speed), eta_seconds=eta,
-                         elapsed_seconds=int(now - t0), estimated=False, **{k: v for k, v in base.items() if k not in ("error",)}, error="")
-                time.sleep(1)
-
-        th = threading.Thread(target=watch, daemon=True)
-        th.start()
-        rc = run_tgbak_logged(["restore", b["filename"], "-o", out])
-        state["stop"] = True
-        th.join(3)
-        if rc != 0 or not os.path.isfile(out):
-            last_err = f"tgbak restore exit {rc} for {b['filename']}"
-            log(f"WARNING: {last_err} - trying an older backup")
-            continue
-        progress(stage="restoring", message="Unpacking...", percent=100.0, bytes_done=total, bytes_total=total, speed_bps=0, eta_seconds=0, **{k: v for k, v in base.items() if k != "error"}, error="")
-        try:
-            n = safe_extract(out, lambda i, t: progress(stage="restoring", message=f"Unpacking {i}/{t} files...", percent=100.0,
-                                                         bytes_done=total, bytes_total=total, speed_bps=0, eta_seconds=0,
-                                                         **{**{k: v for k, v in base.items() if k != "error"}, "files_done": i, "files_total": t}, error=""))
-        except (OSError, tarfile.TarError, EOFError) as e:
-            last_err = f"unpack failed: {e}"
-            log(f"WARNING: {last_err} - trying an older backup")
-            _rm(out)
-            continue
-        _rm(out)
-        write_fp(fingerprint())            # restored state == backup: the first periodic run has nothing to upload
-        progress(stage="restored", message="Restore complete", percent=100.0, **{k: v for k, v in base.items() if k != "error"}, error="")
-        log(f">> [tg_backup] restore OK ({n} entries, {time.time() - t0:.0f}s)")
-        return 0
-    log(f"ERROR: restore failed: {last_err}")
-    progress(stage="failed", message=f"Restore failed (attempt {attempt})", error=last_err[:300], **{k: v for k, v in base.items() if k != "error"})
-    return 2
+    backups = data.get("backups", [])
+    manifests = versions(backups, MANIFEST)
+    legacy = versions(backups, NAME)
+    if manifests:
+        return restore_parts(manifests, backups, base, attempt)
+    if legacy:
+        return restore_legacy(legacy, base, attempt)
+    log(">> [tg_backup] no backup exists yet - fresh start")
+    progress(stage="no_restore", message="No backup yet - fresh state", **base)
+    return 3
 
 
 def main(argv):

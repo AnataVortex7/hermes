@@ -410,7 +410,7 @@ function renderBackup(b) {
   if (b.state === 'disabled') sub.push(b.disabled_reason || 'sync is off for this run');
   else {
     if (b.last_duration_s !== null && b.last_duration_s !== undefined && b.state !== 'running') sub.push('took ' + fmtDur(b.last_duration_s));
-    sub.push('auto every ' + Math.round(b.interval_s / 60) + ' min');
+    sub.push('auto every ' + (b.interval_s >= 7200 ? Math.round(b.interval_s / 3600) + ' h' : Math.round(b.interval_s / 60) + ' min'));
     sub.push(b.ok_count + ' ok / ' + b.fail_count + ' failed since boot');
   }
   if (b.pending) sub.push('manual backup queued');

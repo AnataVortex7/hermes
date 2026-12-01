@@ -113,14 +113,19 @@ On every boot a marked block is (re)written into `workspace/USER.md` telling the
 permissions, so stale "cron is restricted" notes in its memory stop making it refuse.
 Python packages persist via `PYTHONUSERBASE=~/.picow_clow/pyuser` (synced to Drive).
 
-## Backup = tgstorage (Telegram), no more rclone / Google Drive
-`start.sh` saves `~/.picow_clow` + `~/.picoclaw` as **ONE tar.gz** (`hermes-state.tar.gz`, same excludes as before: `cache`, `audio_cache`, `image_cache`, `runtime`, `node_modules`, `__pycache__`, `.env`, `~/.picoclaw/config.json`, `.security.yml`, `*.log/*.pid/*.lock/*.sock`) with `tgbak backup`, through `tg_backup.py`.
-- **Skips when nothing changed** (fingerprint of names/sizes/mtimes), so the `BACKUP_INTERVAL` loop (default 300 s) does not upload the same archive again and again. The server keeps the last `TOKEN_KEEP` (30) versions.
-- Periodic backup waits up to `TGBAK_WAIT_MIN` until the file is on Telegram; the shutdown backup does not wait (`--no-wait`).
-- Needs free disk on the tgstorage server (backup lands on its disk first) and the token limit (`/setlimit`) must be bigger than the archive.
-- **Restore** takes the newest usable version (falls back to an older one if it cannot be served), SHA-256 is verified by `tgbak`, then it is unpacked into `$HOME`. "No backup yet" = fresh start (backups on); an unreachable server = **failed** restore (retry, then CLEAN start with backups OFF so the good backup is never replaced).
-- Python packages (`pyuser`) are inside the same archive, so the old `pyuser.tar.gz` special case is gone.
-- Tests: `python -m unittest tests.test_tg_backup` (fake tgstorage server, full backup -> restore cycle).
+## Backup = tgstorage (Telegram), PART-WISE (only what changed is uploaded)
+`start.sh` -> `tg_backup.py` saves `~/.picow_clow` + `~/.picoclaw` (same excludes as before: `cache`, `audio_cache`, `image_cache`, `runtime`, `node_modules`, `__pycache__`, `.env`, `~/.picoclaw/config.json`, `.security.yml`, `*.log/*.pid/*.lock/*.sock`) with `tgbak backup`.
+- **Parts instead of one big file.** Every sub-folder is its own small archive (`hermes-state.part-<folder>-<id>.tar.gz`); a folder bigger than `TGBAK_SPLIT_MB` (10) is cut again, up to `TGBAK_SPLIT_DEPTH` (3) path levels. Each part has its own fingerprint (names/sizes/mtimes), so a new chat message uploads only the small history part - **not** the python packages (`pyuser`) or the system archive (`archives/system.tar.gz`). Nothing changed = nothing uploaded. This is what keeps the server's outbound traffic low.
+- A tiny **manifest** (`hermes-state.manifest.json`, the list of parts) is uploaded last; it is the commit point. If a part fails to upload, the manifest is not updated and the part is retried on the next run.
+- **Self-healing:** each run asks the server what it has; a part that is missing / LOST there (e.g. rotated out by the server's `TOKEN_KEEP` versions limit) is uploaded again.
+- **Default interval = 8 hours** (`BACKUP_INTERVAL=28800`). The dashboard's **Backup now** button works exactly as before, and a terminal / file-manager change still requests one ~20 s later (`BACKUP_DEBOUNCE`) - both upload only the changed parts. A backup also runs at shutdown.
+- Periodic backup waits up to `TGBAK_WAIT_MIN` until the files are on Telegram; the initial and shutdown backups do not wait (`--no-wait`).
+- Needs free disk on the tgstorage server and the token limit (`/setlimit`) must be bigger than the biggest part.
+- **Restore** reads the newest manifest, takes the newest usable version of every part (falls back to an older one), SHA-256 is verified by `tgbak`, then it is unpacked into `$HOME`. A part that is gone from the server is skipped with a warning; a part that exists but cannot be downloaded = **failed** restore (retry, then CLEAN start with backups OFF so the good backup is never replaced). "No backup yet" = fresh start; an unreachable server = **failed** restore.
+- **Old single-file backups** (`hermes-state.tar.gz`) are still restored; the first backup after that migrates them to parts (one-time full upload).
+- A big single file (e.g. a 50 MB log kept in a tracked folder) is re-uploaded whole when it changes - put such folders in `PERSIST_EXCLUDE` or keep them out of `~/.picoclaw` / `~/.picow_clow`.
+- Env: `TGBAK_SPLIT_MB`, `TGBAK_SPLIT_DEPTH`, `TGBAK_FORCE=1` (upload every part again).
+- Tests: `python -m unittest tests.test_tg_backup` (fake tgstorage server: changed-parts-only, split, self-heal, deleted folders, old-format restore).
 
 ## Backup status + "Backup now" button (`/memory`)
 Every run is recorded by `backup_status.py` (`/tmp/backup_status.json`); the **backup** card on `/memory` shows last backup "X ago", duration, ok/failed counts, the last 10 results and the last error. **Backup now** (`POST /api/backup-now`) creates `/tmp/backup_now`, which the loop watches.
@@ -366,7 +371,7 @@ anywhere** - with the terminal (Machines -> Terminal), the file manager, `unzip`
 
 How: every file whose inode-change time is newer than this boot (`/tmp/persist.boot`, so files that keep an old date, e.g. from a
 zip, are found too) is packed into **one** archive `~/.picow_clow/archives/system.tar.gz`. The normal Drive sync uploads it, the restore
-unpacks it (one big file instead of thousands of small ones - Drive does ~1 small file/s). It is saved every `BACKUP_INTERVAL` (5 min),
+unpacks it (one big file instead of thousands of small ones - Drive does ~1 small file/s). It is saved every `BACKUP_INTERVAL` (8 h),
 **and ~20 s after you close a terminal or change a file in the file manager** (the same trigger file as the dashboard's "Backup now"),
 and once more at shutdown (15 s budget).
 

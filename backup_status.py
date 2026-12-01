@@ -24,9 +24,9 @@ RUNNING_STALE_SECS = 3600          # a "running" backup older than this is consi
 
 def interval_secs():
     try:
-        return max(30, int(float(os.environ.get("BACKUP_INTERVAL", "300") or 300)))
+        return max(30, int(float(os.environ.get("BACKUP_INTERVAL", "28800") or 28800)))
     except ValueError:
-        return 300
+        return 28800
 
 
 def read_state(path=None):
@@ -148,7 +148,7 @@ def alert_text(s):
         return (f"Drive backup failed {s['consecutive_failures']} times in a row"
                 + (": " + s["last_error"][:160] if s["last_error"] else "") + ".")
     if s["overdue"]:
-        return f"No successful Drive backup for {s['last_ok_ago_s'] // 60} min (it should run every {s['interval_s'] // 60} min)."
+        return f"No successful Drive backup for {s['last_ok_ago_s'] // 60} min (it should run every {s['interval_s'] // 3600} h)."
     return ""
 
 

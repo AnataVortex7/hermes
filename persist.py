@@ -313,7 +313,7 @@ def cmd_status():
     if os.path.exists(ARCHIVE):
         print(f"archive: {os.path.getsize(ARCHIVE) / 1048576:.1f} MB, saved {time.strftime('%F %T', time.localtime(os.path.getmtime(ARCHIVE)))}")
     else:
-        print("archive: none yet (first save runs within a few minutes, or touch /tmp/backup_now)")
+        print("archive: none yet (first save runs at the next backup, or touch /tmp/backup_now)")
     return 0
 
 
