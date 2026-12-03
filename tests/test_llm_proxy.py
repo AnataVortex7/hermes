@@ -562,6 +562,62 @@ class ProxyTests(unittest.TestCase):
            {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
     SUMMARY = "Here is a summary of what I found in the logs so far, all three files were inspected carefully."
 
+    # ---- /clear: PicoClaw wipes the history, the next request is [system, ONE user message]
+    OLD_TASK = "# Task\nStatus: IN PROGRESS\n- [x] R1 read logs\n- [ ] R2 fix parser\n"
+
+    def _ws(self):
+        return self.mod.WORKSPACE
+
+    def test_new_conversation_archives_old_task_file(self):
+        self._task_ws(self.OLD_TASK)
+        SCRIPT.append(sse(*text_chunks("Sure, starting the new job ✅")))
+        self.call([{"role": "system", "content": "sys"}, {"role": "user", "content": "write a poem about rain"}])
+        self.assertEqual(len(SEEN), 1)                                   # the request itself still goes to the LLM
+        tasks = os.path.join(self._ws(), "tasks")
+        self.assertFalse(os.path.exists(os.path.join(tasks, "current.md")))
+        done = os.listdir(os.path.join(tasks, "done"))
+        self.assertEqual(len(done), 1)
+        with open(os.path.join(tasks, "done", done[0]), encoding="utf-8") as fh:
+            self.assertIn("R2 fix parser", fh.read())                    # archived, not lost
+
+    def test_continue_keeps_task_file_after_clear(self):
+        for text in ("continue", "पुढे चालू ठेव", "chalu thev"):
+            self._task_ws(self.OLD_TASK)
+            SCRIPT.append(sse(*text_chunks("resuming ✅")))
+            self.call([{"role": "system", "content": "sys"}, {"role": "user", "content": text}])
+            self.assertTrue(os.path.exists(os.path.join(self._ws(), "tasks", "current.md")), text)
+
+    def test_task_file_kept_while_conversation_has_history(self):
+        self._task_ws(self.OLD_TASK)
+        SCRIPT.append(sse(*text_chunks("ok ✅")))
+        self.call([{"role": "system", "content": "sys"}] + self.MID + [{"role": "user", "content": "also add logging"}])
+        self.assertTrue(os.path.exists(os.path.join(self._ws(), "tasks", "current.md")))
+
+    def test_background_summary_call_never_resets_task_file(self):
+        self._task_ws(self.OLD_TASK)
+        SCRIPT.append(sse(*text_chunks("Summary text.")))
+        self.call([{"role": "system", "content": "sys"}, {"role": "user", "content": "summarize"}], tools=False)
+        self.assertTrue(os.path.exists(os.path.join(self._ws(), "tasks", "current.md")))
+
+    def test_reset_can_be_switched_off(self):
+        self._task_ws(self.OLD_TASK)
+        old = self.mod.TASK_RESET_ON_FRESH
+        self.mod.TASK_RESET_ON_FRESH = False
+        self.addCleanup(setattr, self.mod, "TASK_RESET_ON_FRESH", old)
+        SCRIPT.append(sse(*text_chunks("ok ✅")))
+        self.call([{"role": "system", "content": "sys"}, {"role": "user", "content": "new job please"}])
+        self.assertTrue(os.path.exists(os.path.join(self._ws(), "tasks", "current.md")))
+
+    def test_strong_reminder_and_guard_say_tick_now_and_never_redo(self):
+        strong = self.mod.reminder_text(True)
+        self.assertIn("IMMEDIATELY", strong)
+        self.assertIn("Never redo", strong)
+        self.assertNotIn("IMMEDIATELY", self.mod.reminder_text(False))
+        comp = {"_open_items": ["- [ ] R2 fix parser"]}
+        payload = {"messages": []}
+        self.mod.append_nudge(payload, "premature_end", comp)
+        self.assertIn("do NOT redo it", payload["messages"][-1]["content"])
+
     def test_text_reply_while_task_has_open_requirements_is_re_asked(self):
         self._task_ws("# Task\nStatus: IN PROGRESS\n- [x] R1 read logs\n- [ ] R2 fix parser\n")
         SCRIPT.extend([sse(*text_chunks(self.SUMMARY)), sse(*tool_chunks([(0, "c2", "exec", '{"command":"ls"}')]))])
