@@ -431,6 +431,71 @@ def open_task_items(path=None):
     return [ln.strip() for ln in text.splitlines() if re.match(r"\s*[-*]\s*\[ \]", ln)]
 
 
+# After Telegram's /clear (PicoClaw wipes the chat history itself, the command never reaches us) the NEXT agent request
+# holds nothing but the system prompt + ONE user message. A tasks/current.md that is still lying around then belongs to
+# the wiped conversation: the model would "continue" it and the guard above would keep asking for its open items - that is
+# how an old job got repeated. So the file is archived (tasks/done/) and the new task starts from a clean slate.
+# "continue" / "chalu thev" keeps it. LLM_TASK_RESET_ON_FRESH=0 switches this off.
+TASK_RESET_ON_FRESH = os.environ.get("LLM_TASK_RESET_ON_FRESH", "1") != "0"
+_CONTINUE_RE = re.compile(r"\b(continue|resume|carry on|go on|chalu(?: thev| kar)?|pudhe chalu)\b|पुढे चालू|चालू ठेव|सुरू ठेव|चालू कर", re.I)
+
+
+def _message_text(msg):
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return ""
+
+
+def is_fresh_session(payload):
+    """True for an agent request that carries no history: [system..., ONE user message] (e.g. right after /clear)."""
+    msgs = payload.get("messages") if isinstance(payload, dict) else None
+    if not payload.get("tools") or not isinstance(msgs, list):
+        return False
+    rest = [m for m in msgs if isinstance(m, dict) and m.get("role") not in ("system", "developer")]
+    return len(rest) == 1 and rest[0].get("role") == "user"
+
+
+def wants_continue(text):
+    text = (text or "").strip()
+    return len(text) <= 80 and bool(_CONTINUE_RE.search(text))
+
+
+def archive_task_file(path=None, label="cleared"):
+    """Move tasks/current.md to tasks/done/<time>-<label>.md. Returns the new path, or None if there was no file."""
+    path = path or os.path.join(os.path.expanduser(WORKSPACE), "tasks", "current.md")
+    if not os.path.isfile(path):
+        return None
+    done = os.path.join(os.path.dirname(path), "done")
+    try:
+        os.makedirs(done, exist_ok=True)
+        dest = os.path.join(done, time.strftime("%Y%m%d-%H%M%S") + f"-{label}.md")
+        os.replace(path, dest)
+        return dest
+    except OSError as exc:
+        log(f"could not archive {path}: {exc!r}")
+        try:                                   # a stale plan must not survive: delete if it cannot be moved
+            os.remove(path)
+        except OSError:
+            pass
+        return None
+
+
+def reset_task_on_fresh_session(payload, path=None):
+    """Start of a new conversation (after /clear): archive the old tasks/current.md unless the user says 'continue'."""
+    if not TASK_RESET_ON_FRESH or not is_fresh_session(payload):
+        return None
+    rest = [m for m in payload["messages"] if isinstance(m, dict) and m.get("role") not in ("system", "developer")]
+    if wants_continue(_message_text(rest[0])):
+        return None
+    dest = archive_task_file(path, "cleared")
+    if dest:
+        log(f"new conversation (history empty / after /clear): old tasks/current.md archived -> {dest}")
+    return dest
+
+
 def classify(comp, payload):
     """Return a reason string if the reply is bad, else None."""
     try:
@@ -685,8 +750,10 @@ def reminder_text(strong):
         return base
     return (
         base
-        + f" Keep the checklist in {WORKSPACE}/tasks/current.md and update it after each step. "
-        "Do not skip steps, do not shorten code, no placeholders. Tool arguments must be valid "
+        + f" Keep the checklist in {WORKSPACE}/tasks/current.md: create it BEFORE the first step and tick each "
+        "requirement ([x] + one line of evidence) IMMEDIATELY after you verified it, before the next tool call - "
+        "never leave finished work unticked. Never redo a requirement that is already [x]; set Status: DONE as "
+        "soon as all are ticked. Do not skip steps, do not shorten code, no placeholders. Tool arguments must be valid "
         "JSON. Work one step at a time: act, read the result, then the next step."
     )
 
@@ -777,8 +844,9 @@ def append_nudge(payload, reason, comp=None):
     if reason == "premature_end":
         text = ("[hermes-guard] You replied with plain text, but tasks/current.md still has open requirements: "
                 + " | ".join((comp or {}).get("_open_items", [])[:4])
-                + ". If they are really finished, tick them with evidence and set Status: DONE; if you are blocked, set "
-                "Status: BLOCKED with the exact reason and tell the user. Otherwise do NOT stop - call the next tool now.")
+                + ". If the work for them is ALREADY done (check the Log and the tool results above), do NOT redo it: tick them "
+                "now with evidence and set Status: DONE; if you are blocked, set Status: BLOCKED with the exact reason and "
+                "tell the user. Otherwise do NOT stop - call the next tool now.")
     if reason == "protected":
         text = (f"[hermes-guard] BLOCKED: {(comp or {}).get('_violation', 'system change')}. "
                 "The owner has protected the server (app code, Tailscale, bot/API config). " + _DASH_HINT)
@@ -1386,6 +1454,11 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
                 log("/log command: bundling logs and sending them to Telegram")
                 self._reply_log_command(payload, client_wants_stream)
                 return
+            if payload is not None and is_chat:
+                try:
+                    reset_task_on_fresh_session(payload)
+                except Exception as exc:  # noqa: BLE001 - housekeeping must never break a request
+                    log(f"task reset check failed: {exc!r}")
             # Every chat call (agent turns AND background calls such as PicoClaw's history summary, which has no
             # tools) goes through the same path: keep-alive pings, retries and the full time budget. Only the reply
             # validation is limited to agent turns (guard_on inside _guarded_chat_inner).
