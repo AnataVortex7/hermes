@@ -416,4 +416,7 @@ scan. The session is saved in `workspace/whatsapp/store.db`, so restarts do not 
 by a `...@lid` id instead of your number: look for `sender_id` in the log line and put that value in `WHATSAPP_ALLOW_FROM`.
 Note: in PicoClaw v0.3.1 the channel type for native mode is `whatsapp_native` (the docs example with type `whatsapp` means the external bridge);
 `setup_picoclaw.py` writes the right one.
+**Important (fixed):** `config.json` has no `"version"`, so PicoClaw migrates it on load and sets every channel's `type` to its *map key*.
+The channel is therefore stored under the key `whatsapp_native` (not `whatsapp`) - with the key `whatsapp` the type became `whatsapp`
+(external bridge mode, wants `bridge_url`) and the QR code never appeared.
 Tests: `python3 -m unittest tests.test_whatsapp_setup`

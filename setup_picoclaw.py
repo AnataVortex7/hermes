@@ -79,6 +79,9 @@ def write_permission_notes(workspace: Path) -> None:
     user_md.write_text(new_text, encoding="utf-8")
 
 
+WHATSAPP_CHANNEL_KEY = "whatsapp_native"
+
+
 def whatsapp_channel():
     """Optional WhatsApp NATIVE channel (whatsmeow, linked-device QR login). Returns (channel_dict | None, warning | None).
 
@@ -307,7 +310,10 @@ def main() -> None:
     }
     wa, wa_warning = whatsapp_channel()
     if wa:
-        channels["whatsapp"] = wa
+        # The KEY must be "whatsapp_native", not "whatsapp": config.json has no "version", so PicoClaw v0.3.1 migrates it
+        # (migrateV2ToV3) and overwrites every channel's "type" with its map KEY. Key "whatsapp" -> type "whatsapp" =
+        # external bridge mode (looks for bridge_url, never starts). Key "whatsapp_native" -> type "whatsapp_native".
+        channels[WHATSAPP_CHANNEL_KEY] = wa
         print(f"WhatsApp native channel enabled (allow_from: {', '.join(wa['allow_from'])}).")
     elif wa_warning:
         print(f"WARNING: {wa_warning}", file=sys.stderr)
