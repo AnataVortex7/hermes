@@ -24,6 +24,7 @@ import re
 import sqlite3
 import sys
 import threading
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -36,6 +37,9 @@ FLOW_SECONDS = 240          # WhatsApp gives up after ~160 s; keep watching a bi
 POLL_SECONDS = 2
 CAPTION = ("📱 WhatsApp → Linked devices → Link a device → हा QR scan करा.\n"
            "⏱ ~20 सेकंद valid. नवीन QR आला की जुना आपोआप delete होतो.")
+
+MAX_VERSION_FIXES = 2        # automatic "set newest version + reload" rounds after a 405
+REJECTED_VERSION_RE = re.compile(r"client version: (\d+\.\d+\.\d+)")
 
 _lock = threading.Lock()
 
@@ -126,6 +130,118 @@ def gateway_reload():
         return False, repr(exc)[:160]
 
 
+# --------------------------------------------------------------------------- error diagnosis (gateway log)
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+WA_LINE_RE = re.compile(r"whatsapp|\bERR\b|\bERROR\b|outdated|405|websocket", re.I)
+OUTDATED_RE = re.compile(r"client outdated|\(405\)|err-client-outdated", re.I)
+MAX_LOG_LINES = 12
+MAX_LOG_CHARS = 2500
+
+
+def picoclaw_log_file():
+    return os.environ.get("PICOCLAW_LOG_FILE", "").strip() or "/tmp/picoclaw.log"
+
+
+def log_mark():
+    """Current size of the PicoClaw log: everything after it belongs to the login attempt we are about to start."""
+    try:
+        return os.path.getsize(picoclaw_log_file())
+    except OSError:
+        return 0
+
+
+def wa_log_since(mark):
+    """WhatsApp / error lines written to the PicoClaw log after `mark` (ANSI colours stripped, newest last)."""
+    path = picoclaw_log_file()
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            fh.seek(mark if 0 <= mark <= size else 0)      # log was truncated/rotated -> read from the start
+            raw = fh.read(400_000).decode("utf-8", "replace")
+    except OSError:
+        return []
+    lines = []
+    for line in raw.splitlines():
+        line = ANSI_RE.sub("", line).strip()
+        if line and WA_LINE_RE.search(line) and line not in lines[-3:]:
+            lines.append(line[:300])
+    return lines
+
+
+def diagnosis(mark):
+    """Human readable reason + the relevant log lines, appended to every failure message of the flow."""
+    lines = wa_log_since(mark)
+    out = []
+    if any(OUTDATED_RE.search(x) for x in lines):
+        out.append("🔎 कारण: WhatsApp ने client version नाकारला (Client outdated 405). Env WHATSAPP_CLIENT_VERSION "
+                   "(उदा. 2.3000.1054751086, latest web.whatsapp.com चा client_revision) set करून restart करा, "
+                   "किंवा PicoClaw नवीन patch सोबत rebuild करा.")
+    elif not lines:
+        out.append("🔎 या वेळेत log मध्ये WhatsApp ची एकही line आली नाही: WHATSAPP_ENABLED=1 / WHATSAPP_ALLOW_FROM सेट आहेत का, "
+                   "आणि startup log मध्ये 'Channels enabled' मध्ये whatsapp_native आहे का ते तपासा "
+                   "(build suffix मध्ये '+whatsapp' हवं).")
+    if lines:
+        tail = "\n".join(lines[-MAX_LOG_LINES:])
+        out.append("📜 Log (शेवटच्या WhatsApp/error lines):\n" + tail[-MAX_LOG_CHARS:])
+    return "\n\n".join(out)
+
+
+def build_log_file(mark, reason, dest_dir=None):
+    """A redacted .txt with everything the gateway logged since this /waqr started (+ the end of gateway.log)."""
+    try:
+        import log_command
+        secret_re = log_command._secret_regex()
+        scrub = lambda b: log_command.redact(b, secret_re)          # noqa: E731
+    except Exception:  # noqa: BLE001 - never lose the log because redaction is unavailable
+        scrub = lambda b: b                                            # noqa: E731
+    parts = [f"/waqr failed: {reason}\ntime: {time.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+             f"picoclaw build: {_read_small('/etc/picoclaw-version') or 'unknown'}\n"
+             f"version file ({version_file_path()}): {_read_small(version_file_path()) or 'none'}\n"]
+    for title, path, start in (("PICOCLAW LOG since /waqr", picoclaw_log_file(), mark),
+                               ("GATEWAY LOG (tail)", os.path.join(os.environ.get("PICOCLAW_HOME", os.path.join(HOME, ".picoclaw")),
+                                                                    "logs", "gateway.log"), -60000)):
+        try:
+            size = os.path.getsize(path)
+            begin = start if start >= 0 else max(0, size + start)
+            with open(path, "rb") as fh:
+                fh.seek(begin if begin <= size else 0)
+                body = ANSI_RE.sub("", fh.read(300_000).decode("utf-8", "replace")).encode("utf-8")
+            parts.append(f"\n===== {title} ({path}) =====\n" + scrub(body).decode("utf-8", "replace"))
+        except OSError:
+            parts.append(f"\n===== {title} ({path}) =====\n(not readable)\n")
+    out = os.path.join(dest_dir or tempfile.gettempdir(), "waqr-error-log.txt")
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write("".join(parts))
+    return out
+
+
+def _read_small(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read(200).strip()
+    except OSError:
+        return ""
+
+
+def version_file_path():
+    try:
+        import wa_version
+        return wa_version.version_file()
+    except Exception:  # noqa: BLE001
+        return "/tmp/wa_version.txt"
+
+
+def send_log_file(token, ids, mark, reason):
+    """Failure path: upload the log as a .txt document to every owner chat."""
+    try:
+        import log_command
+        path = build_log_file(mark, reason)
+        for chat in ids:
+            log_command.send_document(token, chat, path, f"📎 /waqr error log ({reason})")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[waqr] could not send the log file: {exc!r}", file=sys.stderr)
+
+
 # --------------------------------------------------------------------------- QR image + Telegram
 def make_png(code):
     try:
@@ -184,14 +300,22 @@ def _owner():
 
 
 # --------------------------------------------------------------------------- the flow
-def run_flow(token, ids, say=None, timeout=FLOW_SECONDS, poll=POLL_SECONDS, sleep=time.sleep, clock=time.time):
+def run_flow(token, ids, say=None, timeout=FLOW_SECONDS, poll=POLL_SECONDS, sleep=time.sleep, clock=time.time,
+             send_file=None, resolve_version=None, write_version=None):
     """Get a live QR (reload the gateway if needed) and keep the newest QR photo in Telegram until linked/expired."""
     say = say or (lambda text: [send_text(token, c, text) for c in ids])
+    send_file = send_file or (lambda mark, reason: send_log_file(token, ids, mark, reason))
+    if resolve_version is None or write_version is None:
+        import wa_version
+        resolve_version = resolve_version or wa_version.resolve
+        write_version = write_version or wa_version.write
+    rejected, fixes = set(), 0
     jid = linked_jid()
     if jid:
         say(f"✅ WhatsApp आधीच linked आहे ({jid}). नवीन QR हवा असेल तर आधी WhatsApp मधून जुनं linked device काढा आणि "
             "session folder (workspace/whatsapp) delete करा.")
         return "already-linked"
+    mark = log_mark()
     code, mtime = read_qr()
     if not (code and clock() - mtime < FRESH_SECONDS):
         try:
@@ -201,13 +325,50 @@ def run_flow(token, ids, say=None, timeout=FLOW_SECONDS, poll=POLL_SECONDS, slee
         ok, msg = gateway_reload()
         if not ok:
             say(f"❌ Gateway reload फेल ({msg}). PicoClaw चालू आहे का तपासा; नाहीतर container restart करा - "
-                "restart नंतर नवीन QR आपोआप येतो आणि /waqr तो पाठवेल.")
+                "restart नंतर नवीन QR आपोआप येतो आणि /waqr तो पाठवेल.\n\n" + diagnosis(0))
+            send_file(0, "gateway reload failed")
             return "reload-failed"
         say("⏳ WhatsApp login सुरू करतोय, QR १०-३० सेकंदात येईल. फोन तयार ठेवा.")
     deadline = clock() + timeout
     last, sent = None, {}
     while clock() < deadline:
         code, _ = read_qr()
+        if code is None and last is None:
+            new_lines = wa_log_since(mark)
+            if any(OUTDATED_RE.search(x) for x in new_lines):
+                for x in new_lines:
+                    m = REJECTED_VERSION_RE.search(x)
+                    if m:
+                        rejected.add(m.group(1))
+                # 405: find the newest version WhatsApp has not rejected yet, write it, restart the login - automatically
+                fixed = None
+                if fixes < MAX_VERSION_FIXES:
+                    try:
+                        fixed = resolve_version(exclude=rejected)
+                    except Exception:  # noqa: BLE001
+                        fixed = None
+                if fixed:
+                    fixes += 1
+                    write_version(fixed)
+                    say(f"🔧 WhatsApp ने version नाकारला (405). आपोआप नवीन version {fixed} set करून परत प्रयत्न करतोय "
+                        f"({fixes}/{MAX_VERSION_FIXES})...")
+                    mark = log_mark()
+                    try:
+                        os.unlink(qr_file())
+                    except OSError:
+                        pass
+                    ok, msg = gateway_reload()
+                    if not ok:
+                        say(f"❌ Gateway reload फेल ({msg}).\n\n" + diagnosis(0))
+                        send_file(0, "gateway reload failed after version fix")
+                        return "reload-failed"
+                    deadline = clock() + timeout
+                    sleep(poll)
+                    continue
+                say("❌ WhatsApp ने login नाकारला (Client outdated 405) आणि आपोआप चालेल असा नवा version मिळाला नाही; QR येणार नाही.\n\n"
+                    + diagnosis(mark))
+                send_file(mark, "client outdated 405")
+                return "client-outdated"
         if code and code != last:
             try:
                 png = make_png(code)
@@ -229,12 +390,14 @@ def run_flow(token, ids, say=None, timeout=FLOW_SECONDS, poll=POLL_SECONDS, slee
             if jid:
                 say(f"✅ WhatsApp linked ({jid}). आता WhatsApp वरून message पाठवून बघा.")
                 return "linked"
-            say("⌛ QR expire झाला (link झालं नाही). पुन्हा /waqr पाठवा.")
+            say("⌛ QR expire झाला (link झालं नाही). पुन्हा /waqr पाठवा.\n\n" + diagnosis(mark))
+            send_file(mark, "QR expired")
             return "expired"
         sleep(poll)
     for chat, mid in sent.items():
         delete_message(token, chat, mid)
-    say("⌛ वेळ संपली, QR मिळाला नाही / scan झाला नाही. पुन्हा /waqr पाठवा.")
+    say("⌛ वेळ संपली, QR मिळाला नाही / scan झाला नाही. पुन्हा /waqr पाठवा.\n\n" + diagnosis(mark))
+    send_file(mark, "timeout, no QR" if last is None else "timeout, not scanned")
     return "timeout"
 
 

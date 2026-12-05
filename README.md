@@ -426,6 +426,9 @@ rejected by WhatsApp. `patches/picoclaw-whatsapp-version.patch` (applied in the 
 version before connecting: 1) env `WHATSAPP_CLIENT_VERSION` (e.g. `2.3000.1054751086`) if set, else 2) the latest version fetched from
 web.whatsapp.com, else 3) a built-in fallback. The log shows `WhatsApp client version ...`. If WhatsApp ever says outdated again, set
 `WHATSAPP_CLIENT_VERSION` to a newer number (no rebuild needed, only a restart).
+**Automatic (no manual setting needed):** `wa_version.py` finds the newest version (web.whatsapp.com, else whatsmeow `main` on GitHub) and writes
+`/tmp/wa_version.txt` (`WHATSAPP_VERSION_FILE`) at every boot (when `WHATSAPP_ENABLED=1`); the patched PicoClaw uses that file while it is < 24 h old.
+If `/waqr` still sees a 405 it picks the next newer version that was not rejected, writes it, reloads the gateway and retries (max 2 rounds).
 
 ## WhatsApp QR in Telegram (`/waqr`, `waqr`)
 Linking WhatsApp no longer needs you to watch the deploy log. Send **`/waqr`** to the bot (or tell the agent "whatsapp connect": it runs `waqr`).
@@ -438,6 +441,10 @@ do not ask again. If the QR expired (~2.5 min) just send `/waqr` again.
   restart for a few seconds, so do not send `/waqr` in the middle of a running agent job.
 - `/waqr` is answered by `llm_proxy.py` (like `/log`): no LLM call, 0 tokens. `WA_QR_COMMAND=0` turns it off. `waqr status` shows linked / not linked.
 - Needs `WHATSAPP_ENABLED=1` and `WHATSAPP_ALLOW_FROM`. If already linked, `/waqr` just says so.
+- **Errors / timeout:** if no QR arrives (or it expires, or the reload fails) the Telegram message now includes the reason and the last WhatsApp/error
+  lines of `/tmp/picoclaw.log` written since `/waqr` started (`PICOCLAW_LOG_FILE` to change the path). A `Client outdated (405)` line stops the wait
+  immediately (result `client-outdated`) after the automatic version fix above failed.
+  On every failure a redacted **`waqr-error-log.txt`** (PicoClaw log since `/waqr` + end of `gateway.log`) is also sent to Telegram as a file. An empty log means WhatsApp is probably not enabled in this build/config.
 - Tests: `python3 -m unittest tests.test_wa_qr`
 
 

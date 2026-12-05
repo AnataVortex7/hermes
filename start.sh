@@ -347,6 +347,8 @@ trap cleanup SIGTERM SIGINT EXIT
 if command -v picoclaw >/dev/null 2>&1 && run_logged /tmp/setup_picoclaw.log python3 /app/setup_picoclaw.py; then
   echo ">> Starting PicoClaw gateway (Telegram)..."
   echo ">> PicoClaw build: $(cat /etc/picoclaw-version 2>/dev/null || echo unknown)  (\"+summaryfix\" = summary patch, \"+whatsapp\" = WhatsApp native support)"
+  # WhatsApp rejects old client versions (405, no QR): resolve the current one BEFORE the gateway connects (best effort)
+  case "${WHATSAPP_ENABLED:-}" in 1|true|TRUE|yes|on) timeout 40 python3 /app/wa_version.py 2>&1 | sed 's/^/>> /' || true ;; esac
   : > /tmp/picoclaw.log
   tail -n +1 -f /tmp/picoclaw.log &
   TAIL_PID=$!
