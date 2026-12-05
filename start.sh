@@ -1,6 +1,8 @@
 #!/bin/bash
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 export TZ="Asia/Kolkata"
+# Low-RAM defaults (512 MB plans): fewer glibc malloc arenas for Python threads, no .pyc files written.
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}" PYTHONDONTWRITEBYTECODE=1
 
 # Mirror everything this script prints (= what the Render/Koyeb log page shows) into /tmp/server.log, so the
 # Telegram /log command can send the complete server log. Output still goes to the platform log unchanged.
@@ -80,14 +82,24 @@ fi
 # 1b. TAILSCALE (background, userspace mode: works on Koyeb without TUN/NET_ADMIN)
 # Needs TAILSCALE_AUTHKEY (use a Reusable + Ephemeral key). Services that listen
 # only on 127.0.0.1 are forwarded to your tailnet with `tailscale serve --tcp`.
+# marker "Tailscale is off" (hdash restore does not wait for it): set when there is no usable key or the login failed
+mkdir -p /tmp/tailscale; rm -f /tmp/tailscale/disabled
+case "$TAILSCALE_AUTHKEY" in
+  "") touch /tmp/tailscale/disabled ;;
+  tskey-*) ;;
+  *) echo ">> [tailscale] TAILSCALE_AUTHKEY does not look like a Tailscale key (tskey-auth-...) - tailscaled is NOT started"
+     touch /tmp/tailscale/disabled; TAILSCALE_AUTHKEY="" ;;
+esac
 if [ -n "$TAILSCALE_AUTHKEY" ] && command -v tailscaled >/dev/null 2>&1; then
   (
     TS_SOCK=/tmp/tailscale/tailscaled.sock
     TS="tailscale --socket=$TS_SOCK"
     mkdir -p /tmp/tailscale
     echo ">> [tailscale] starting tailscaled (userspace)..."
-    tailscaled --tun=userspace-networking --state=mem: --socket="$TS_SOCK" \
+    GOGC="${TAILSCALED_GOGC:-50}" GOMEMLIMIT="${TAILSCALED_GOMEMLIMIT:-48MiB}" \
+      tailscaled --tun=userspace-networking --state=mem: --socket="$TS_SOCK" \
       --socks5-server=localhost:1055 >/tmp/tailscale/tailscaled.log 2>&1 &
+    TSD_PID=$!
     for _ in $(seq 1 30); do [ -S "$TS_SOCK" ] && break; sleep 1; done
     if timeout 90 $TS up --auth-key="$TAILSCALE_AUTHKEY" \
          --hostname="${TAILSCALE_HOSTNAME:-hermes}" --accept-dns=false; then
@@ -105,6 +117,11 @@ if [ -n "$TAILSCALE_AUTHKEY" ] && command -v tailscaled >/dev/null 2>&1; then
     else
       echo ">> [tailscale] 'tailscale up' failed - last log lines:"
       tail -n 15 /tmp/tailscale/tailscaled.log 2>/dev/null
+      if [ "${TAILSCALE_KEEP_ON_FAIL:-0}" != "1" ] && [ -n "$TSD_PID" ]; then
+        echo ">> [tailscale] login failed (check TAILSCALE_AUTHKEY: expired / revoked / not an auth key) - stopping tailscaled to free ~35 MB RAM"
+        kill "$TSD_PID" 2>/dev/null || true
+        touch /tmp/tailscale/disabled
+      fi
     fi
   ) &
 elif [ -n "$TAILSCALE_AUTHKEY" ]; then
@@ -333,7 +350,7 @@ if command -v picoclaw >/dev/null 2>&1 && run_logged /tmp/setup_picoclaw.log pyt
   : > /tmp/picoclaw.log
   tail -n +1 -f /tmp/picoclaw.log &
   TAIL_PID=$!
-  picoclaw gateway >> /tmp/picoclaw.log 2>&1 &
+  GOGC="${PICOCLAW_GOGC:-50}" GOMEMLIMIT="${PICOCLAW_GOMEMLIMIT:-200MiB}" picoclaw gateway >> /tmp/picoclaw.log 2>&1 &
   APP_PID=$!
   # bring back dashboards published earlier with `hdash start` (waits for Tailscale itself)
   ( hdash restore >> /tmp/dash.log 2>&1 & ) 2>/dev/null
@@ -419,7 +436,7 @@ ${ERR_LOG}"
 📋 Error Log:
 ${ERR_LOG}"
     sleep 3
-    picoclaw gateway >> /tmp/picoclaw.log 2>&1 &
+    GOGC="${PICOCLAW_GOGC:-50}" GOMEMLIMIT="${PICOCLAW_GOMEMLIMIT:-200MiB}" picoclaw gateway >> /tmp/picoclaw.log 2>&1 &
     APP_PID=$!
     RUN_START=$(date +%s)
   done

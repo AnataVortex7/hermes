@@ -440,3 +440,12 @@ do not ask again. If the QR expired (~2.5 min) just send `/waqr` again.
 - Needs `WHATSAPP_ENABLED=1` and `WHATSAPP_ALLOW_FROM`. If already linked, `/waqr` just says so.
 - Tests: `python3 -m unittest tests.test_wa_qr`
 
+
+## Lower RAM use (512 MB plans)
+- `start.sh` exports `MALLOC_ARENA_MAX=2` (fewer glibc arenas for the Python threads) and `PYTHONDONTWRITEBYTECODE=1`.
+- PicoClaw gateway starts with `GOGC=50 GOMEMLIMIT=200MiB` (override: `PICOCLAW_GOGC`, `PICOCLAW_GOMEMLIMIT`); tailscaled with `GOGC=50 GOMEMLIMIT=48MiB`
+  (`TAILSCALED_GOGC`, `TAILSCALED_GOMEMLIMIT`). These only make the Go GC collect earlier, nothing is killed.
+- If `tailscale up` fails (wrong/expired `TAILSCALE_AUTHKEY`), tailscaled is stopped, because without a login it only wastes ~35 MB.
+  `TAILSCALE_KEEP_ON_FAIL=1` keeps it running.
+- `RAM_GUARD_PERCENT` stays 91: on a 512 MB plan the guard never goes above `100 - RAM_GUARD_MIN_FREE_MB/limit` (= 93.75 %) anyway.
+  Real headroom comes from a lower baseline, not from a higher kill threshold.
