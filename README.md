@@ -420,3 +420,23 @@ Note: in PicoClaw v0.3.1 the channel type for native mode is `whatsapp_native` (
 The channel is therefore stored under the key `whatsapp_native` (not `whatsapp`) - with the key `whatsapp` the type became `whatsapp`
 (external bridge mode, wants `bridge_url`) and the QR code never appeared.
 Tests: `python3 -m unittest tests.test_whatsapp_setup`
+
+**WhatsApp "Client outdated (405)" (fixed).** PicoClaw v0.3.1 ships a whatsmeow release whose built-in WhatsApp Web version (2.3000.1033703022) is
+rejected by WhatsApp. `patches/picoclaw-whatsapp-version.patch` (applied in the `picobuild` stage when `PICOCLAW_WHATSAPP=on`) sets the client
+version before connecting: 1) env `WHATSAPP_CLIENT_VERSION` (e.g. `2.3000.1054751086`) if set, else 2) the latest version fetched from
+web.whatsapp.com, else 3) a built-in fallback. The log shows `WhatsApp client version ...`. If WhatsApp ever says outdated again, set
+`WHATSAPP_CLIENT_VERSION` to a newer number (no rebuild needed, only a restart).
+
+## WhatsApp QR in Telegram (`/waqr`, `waqr`)
+Linking WhatsApp no longer needs you to watch the deploy log. Send **`/waqr`** to the bot (or tell the agent "whatsapp connect": it runs `waqr`).
+You get the QR as a **photo** in Telegram -> WhatsApp -> Linked devices -> Link a device -> scan. WhatsApp changes the QR about every 20 s: the new
+photo arrives and the old one is deleted. A "WhatsApp linked" message ends the flow; the session is saved (workspace/whatsapp/store.db), so restarts
+do not ask again. If the QR expired (~2.5 min) just send `/waqr` again.
+- How: the PicoClaw patch writes the raw QR string to `WHATSAPP_QR_FILE` (default `/tmp/whatsapp_qr.txt`) and removes it when the login ends.
+  `wa_qr.py` renders it (`qrcode[pil]`) and uploads it with `sendPhoto` using the bot token. With no live QR it POSTs the gateway `/reload`
+  (token from `~/.picoclaw/.picoclaw.pid`), which restarts the channels and starts a new WhatsApp login. **Side effect:** Telegram and WhatsApp channels
+  restart for a few seconds, so do not send `/waqr` in the middle of a running agent job.
+- `/waqr` is answered by `llm_proxy.py` (like `/log`): no LLM call, 0 tokens. `WA_QR_COMMAND=0` turns it off. `waqr status` shows linked / not linked.
+- Needs `WHATSAPP_ENABLED=1` and `WHATSAPP_ALLOW_FROM`. If already linked, `/waqr` just says so.
+- Tests: `python3 -m unittest tests.test_wa_qr`
+

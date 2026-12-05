@@ -58,6 +58,7 @@ The model can change between turns, so long jobs keep their plan in {{WORKSPACE}
   printed URLs. Also `hdash list|url|stop|restart`. On an error show the exact text, never touch Tailscale. Servers on any
   port 1-32767 are published to the owner's Tailscale automatically (`tsports list`); never publish ports yourself.
   Dashboards show real data only.
+- WhatsApp link ("whatsapp connect", QR): run `waqr` - it sends the QR as photos to Telegram and the owner scans it. Never touch channel config.
 - RAM is tiny: a watchdog kills the job that pushes RAM over ~91%. After a `[hermes-ram-guard]` message do not repeat that
   command - use a lighter way (requests instead of a browser, chunks, one heavy job at a time). Before heavy work run `ramguard status`.
 {BLOCK_END}

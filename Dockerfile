@@ -25,6 +25,10 @@ RUN mkdir -p /out; \
           git apply /patches/picoclaw-summary-fix.patch; \
           SUFFIX="+summaryfix$SUFFIX"; \
         fi; \
+        if [ "$PICOCLAW_WHATSAPP" = "on" ]; then \
+          git apply --check /patches/picoclaw-whatsapp-version.patch; \
+          git apply /patches/picoclaw-whatsapp-version.patch; \
+        fi; \
         echo ">> building picoclaw $PICOCLAW_VERSION with tags: $TAGS"; \
         go build -p 1 -tags "$TAGS" -ldflags "-s -w" -o /out/picoclaw ./cmd/picoclaw; \
         /out/picoclaw --help >/dev/null 2>&1 || true; \
@@ -100,7 +104,9 @@ COPY start.sh /app/start.sh
 COPY setup_picoclaw.py /app/setup_picoclaw.py
 COPY llm_proxy.py /app/llm_proxy.py
 COPY notify.py /app/notify.py
+RUN pip install --no-cache-dir "qrcode[pil]"
 COPY log_command.py /app/log_command.py
+COPY wa_qr.py /app/wa_qr.py
 RUN chmod +x /app/start.sh
 
 # tgbak = backup/restore client for the tgstorage server (Python stdlib only). Replaces rclone.

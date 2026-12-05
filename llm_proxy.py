@@ -42,6 +42,10 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+try:                                      # Telegram /waqr command (WhatsApp QR as photo), see wa_qr.py
+    import wa_qr
+except Exception:  # noqa: BLE001
+    wa_qr = None
 try:                                      # Telegram /log command (logs zip), see log_command.py
     import log_command
 except Exception:  # noqa: BLE001 - the proxy must start even if this optional file is missing
@@ -1454,6 +1458,11 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
                 log("/log command: bundling logs and sending them to Telegram")
                 self._reply_log_command(payload, client_wants_stream)
                 return
+            # "/waqr" typed in Telegram: WhatsApp link QR is sent to Telegram as a photo, the real LLM is never called.
+            if payload is not None and is_chat and wa_qr is not None and wa_qr.is_waqr_command(payload):
+                log("/waqr command: sending the WhatsApp QR to Telegram")
+                self._reply_waqr_command(payload, client_wants_stream)
+                return
             if payload is not None and is_chat:
                 try:
                     reset_task_on_fresh_session(payload)
@@ -1494,6 +1503,22 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
                     self._send_json(502, {"error": {"message": f"stream_proxy error: {exc}"}})
             except Exception:  # noqa: BLE001
                 pass
+
+    def _reply_waqr_command(self, payload, as_stream):
+        try:
+            text = wa_qr.start_async()
+        except Exception as exc:  # noqa: BLE001
+            log(f"/waqr failed: {exc!r}")
+            text = f"❌ /waqr फेल: {exc!r}"[:300]
+        comp = {"id": "chatcmpl-waqrcmd", "object": "chat.completion", "model": str(payload.get("model") or ""),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
+        self._sse_open = False
+        self._client_gone = False
+        if as_stream:
+            self._send_sse(comp)
+        else:
+            self._send_json(200, comp)
 
     def _reply_log_command(self, payload, as_stream):
         try:
