@@ -36,6 +36,10 @@ class WhatsAppChannelTests(unittest.TestCase):
         ch, warn = self.run_wa({"WHATSAPP_ENABLED": "1", "WHATSAPP_ALLOW_FROM": "1", "WHATSAPP_FORCE": "1"}, version="v0.3.1")
         self.assertIsNotNone(ch)
 
+    def test_channel_key_is_whatsapp_native_because_picoclaw_migration_overwrites_type_with_the_key(self):
+        # PicoClaw v0.3.1 migrateV2ToV3 does chVal["type"] = <map key>; key "whatsapp" would turn the channel into bridge mode.
+        self.assertEqual(setup_picoclaw.WHATSAPP_CHANNEL_KEY, "whatsapp_native")
+
 
 if __name__ == "__main__":
     unittest.main()
