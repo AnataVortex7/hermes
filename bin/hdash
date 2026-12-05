@@ -262,6 +262,8 @@ def cmd_restore(_):
         return
     if not NO_TS:
         for _i in range(90):                  # wait for tailscale (started in the background at boot)
+            if os.path.exists(os.path.join(os.path.dirname(TS_SOCK), "disabled")):
+                break                         # no key / login failed: tailscaled was stopped, do not wait for it
             try:
                 if ts("status", timeout=5).returncode == 0 and ts_ip():
                     break

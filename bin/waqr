@@ -1,0 +1,3 @@
+#!/bin/bash
+# waqr | waqr status  - send the WhatsApp link QR to Telegram as a photo (see /app/wa_qr.py)
+exec python3 /app/wa_qr.py "$@"
