@@ -428,6 +428,7 @@ web.whatsapp.com, else 3) a built-in fallback. The log shows `WhatsApp client ve
 `WHATSAPP_CLIENT_VERSION` to a newer number (no rebuild needed, only a restart).
 **Automatic (no manual setting needed):** `wa_version.py` finds the newest version (web.whatsapp.com, else whatsmeow `main` on GitHub) and writes
 `/tmp/wa_version.txt` (`WHATSAPP_VERSION_FILE`) at every boot (when `WHATSAPP_ENABLED=1`); the patched PicoClaw uses that file while it is < 24 h old.
+**Root causes fixed in the patch:** (1) whatsmeow's `SetWAVersion` never updated `BaseClientPayload.UserAgent.AppVersion`, so the OLD version kept going out on the wire even with a new one configured; the patch sets both. (2) `/reload` only restarts channels whose config hash changed, so it never started a new WhatsApp login; `/waqr` now creates `/tmp/whatsapp_relogin` (`WHATSAPP_RELOGIN_FILE`) which the patched channel manager consumes to force a stop/start of `whatsapp_native`. (3) `wa_version.py` reads web.whatsapp.com (`data-btmanifest`), then wppconnect's `versions.json`, then whatsmeow main.
 If `/waqr` still sees a 405 it picks the next newer version that was not rejected, writes it, reloads the gateway and retries (max 2 rounds).
 
 ## WhatsApp QR in Telegram (`/waqr`, `waqr`)
@@ -444,7 +445,8 @@ do not ask again. If the QR expired (~2.5 min) just send `/waqr` again.
 - **Errors / timeout:** if no QR arrives (or it expires, or the reload fails) the Telegram message now includes the reason and the last WhatsApp/error
   lines of `/tmp/picoclaw.log` written since `/waqr` started (`PICOCLAW_LOG_FILE` to change the path). A `Client outdated (405)` line stops the wait
   immediately (result `client-outdated`) after the automatic version fix above failed.
-  On every failure a redacted **`waqr-error-log.txt`** (PicoClaw log since `/waqr` + end of `gateway.log`) is also sent to Telegram as a file. An empty log means WhatsApp is probably not enabled in this build/config.
+  The patched channel now logs `WhatsApp channel starting` / `QR code generated` / `no QR code after 45s` at WARN level (visible at the default log level)
+  and whatsmeow's own connection log at INFO (`WHATSAPP_LOG_LEVEL=WARN` to silence). On every failure a redacted **`waqr-error-log.txt`** (now with an ENVIRONMENT block: session folder, linked state, network checks to WhatsApp hosts) (PicoClaw log since `/waqr` + end of `gateway.log`) is also sent to Telegram as a file. An empty log means WhatsApp is probably not enabled in this build/config.
 - Tests: `python3 -m unittest tests.test_wa_qr`
 
 

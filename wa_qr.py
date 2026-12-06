@@ -118,6 +118,13 @@ def gateway_reload():
         port = str(data.get("port") or port)
     except (OSError, ValueError):
         pass
+    # PicoClaw's /reload only restarts channels whose config CHANGED; this file (read by the patched channel manager)
+    # forces the WhatsApp channel to stop/start, i.e. a brand new QR login.
+    try:
+        with open(os.environ.get("WHATSAPP_RELOGIN_FILE", "").strip() or "/tmp/whatsapp_relogin", "w", encoding="utf-8") as fh:
+            fh.write(str(time.time()))
+    except OSError:
+        pass
     req = urllib.request.Request(f"http://127.0.0.1:{port}/reload", data=b"", method="POST")
     if token:
         req.add_header("Authorization", "Bearer " + token)
@@ -176,14 +183,45 @@ def diagnosis(mark):
         out.append("🔎 कारण: WhatsApp ने client version नाकारला (Client outdated 405). Env WHATSAPP_CLIENT_VERSION "
                    "(उदा. 2.3000.1054751086, latest web.whatsapp.com चा client_revision) set करून restart करा, "
                    "किंवा PicoClaw नवीन patch सोबत rebuild करा.")
-    elif not lines:
-        out.append("🔎 या वेळेत log मध्ये WhatsApp ची एकही line आली नाही: WHATSAPP_ENABLED=1 / WHATSAPP_ALLOW_FROM सेट आहेत का, "
-                   "आणि startup log मध्ये 'Channels enabled' मध्ये whatsapp_native आहे का ते तपासा "
-                   "(build suffix मध्ये '+whatsapp' हवं).")
+    elif not any(re.search(r"whatsapp", x, re.I) and not re.search(r"Channels enabled", x) for x in lines):
+        out.append("🔎 कारण अजून स्पष्ट नाही: Gateway log मध्ये WhatsApp ची एकही line आली नाही (QR, error, किंवा 'WhatsApp channel starting'). "
+                   "म्हणजे channel सुरू झाला नाही किंवा नवीन build चा patch (+whatsapp) चालत नाही. "
+                   "सोबतची waqr-error-log.txt मध्ये ENVIRONMENT (session folder, network checks) बघा.")
     if lines:
         tail = "\n".join(lines[-MAX_LOG_LINES:])
         out.append("📜 Log (शेवटच्या WhatsApp/error lines):\n" + tail[-MAX_LOG_CHARS:])
     return "\n\n".join(out)
+
+
+def probe_host(host, port=443, timeout=6):
+    """TCP + TLS handshake to host:port, e.g. WhatsApp's websocket host. Returns 'OK 123ms' or the error."""
+    import socket
+    import ssl
+    t0 = time.time()
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as raw:
+            with ssl.create_default_context().wrap_socket(raw, server_hostname=host):
+                pass
+        return f"OK {int((time.time() - t0) * 1000)}ms"
+    except Exception as exc:  # noqa: BLE001
+        return f"FAILED {exc!r}"[:160]
+
+
+def environment_report():
+    db = session_db()
+    folder = os.path.dirname(db)
+    try:
+        files = ", ".join(f"{n} ({os.path.getsize(os.path.join(folder, n))}b)" for n in sorted(os.listdir(folder))) or "empty"
+    except OSError:
+        files = "folder does not exist"
+    return (f"WHATSAPP_ENABLED={os.environ.get('WHATSAPP_ENABLED', '')!r} "
+            f"WHATSAPP_ALLOW_FROM set={bool(os.environ.get('WHATSAPP_ALLOW_FROM', '').strip())} "
+            f"WHATSAPP_CLIENT_VERSION={os.environ.get('WHATSAPP_CLIENT_VERSION', '')!r}\n"
+            f"linked (store.db): {linked_jid()}\nsession folder {folder}: {files}\n"
+            f"qr file {qr_file()}: {'exists' if os.path.exists(qr_file()) else 'missing'}\n"
+            f"network web.whatsapp.com:443 -> {probe_host('web.whatsapp.com')}\n"
+            f"network g.whatsapp.net:443 -> {probe_host('g.whatsapp.net')}\n"
+            f"network raw.githubusercontent.com:443 -> {probe_host('raw.githubusercontent.com')}\n")
 
 
 def build_log_file(mark, reason, dest_dir=None):
@@ -197,6 +235,10 @@ def build_log_file(mark, reason, dest_dir=None):
     parts = [f"/waqr failed: {reason}\ntime: {time.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
              f"picoclaw build: {_read_small('/etc/picoclaw-version') or 'unknown'}\n"
              f"version file ({version_file_path()}): {_read_small(version_file_path()) or 'none'}\n"]
+    try:
+        parts.append("\n===== ENVIRONMENT =====\n" + environment_report())
+    except Exception as exc:  # noqa: BLE001
+        parts.append(f"\n===== ENVIRONMENT =====\n(report failed: {exc!r})\n")
     for title, path, start in (("PICOCLAW LOG since /waqr", picoclaw_log_file(), mark),
                                ("GATEWAY LOG (tail)", os.path.join(os.environ.get("PICOCLAW_HOME", os.path.join(HOME, ".picoclaw")),
                                                                     "logs", "gateway.log"), -60000)):
