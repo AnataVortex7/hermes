@@ -124,6 +124,13 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(result, "client-outdated"); self.assertEqual(len(self.versions), wa_qr.MAX_VERSION_FIXES)
         self.assertEqual(self.files, ["client outdated 405"])
 
+    def test_gateway_reload_creates_the_relogin_trigger_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            trig = os.path.join(d, "relogin")
+            with mock.patch.dict(os.environ, {"WHATSAPP_RELOGIN_FILE": trig, "PICOCLAW_HOME": d, "PICOCLAW_HEALTH_PORT": "1"}):
+                ok, _ = wa_qr.gateway_reload()          # nothing listens on port 1 -> fails, trigger is already written
+            self.assertFalse(ok); self.assertTrue(os.path.exists(trig))
+
     def test_timeout_sends_the_log_file(self):
         result, _, _, _ = self.run_flow([None], [None])
         self.assertEqual(result, "timeout"); self.assertEqual(self.files, ["timeout, no QR"])
@@ -141,6 +148,19 @@ class FlowTests(unittest.TestCase):
         self.assertIn("boom", text); self.assertNotIn("OLD LINE", text); self.assertNotIn("SECRETSECRET", text)
         self.assertIn("timeout, no QR", text)
 
+    def test_log_with_only_non_whatsapp_lines_is_reported_as_no_whatsapp_activity(self):
+        lines = ["21:09:48 WRN tools deny patterns are disabled", "  ✓ Channels enabled: [whatsapp_native telegram]"]
+        with mock.patch.object(wa_qr, "wa_log_since", lambda mark: lines):
+            result, said, _, _ = self.run_flow([None], [None])
+        self.assertEqual(result, "timeout"); self.assertIn("WhatsApp ची एकही line", said[-1])
+
+    def test_environment_report_lists_session_folder_and_network(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, {"WHATSAPP_SESSION_PATH": d, "WHATSAPP_ENABLED": "1"}), \
+                 mock.patch.object(wa_qr, "probe_host", lambda host, *a, **k: "OK 5ms"):
+                rep = wa_qr.environment_report()
+        self.assertIn("web.whatsapp.com:443 -> OK 5ms", rep); self.assertIn("session folder", rep)
+
     def test_timeout_with_other_errors_attaches_log_tail(self):
         lines = ["21:09:54 ERR channels whatsapp_native start failed: connect: dial tcp: i/o timeout"]
         with mock.patch.object(wa_qr, "wa_log_since", lambda mark: lines):
@@ -150,7 +170,7 @@ class FlowTests(unittest.TestCase):
     def test_timeout_with_empty_log_explains_whatsapp_may_be_off(self):
         with mock.patch.object(wa_qr, "wa_log_since", lambda mark: []):
             result, said, _, _ = self.run_flow([None], [None])
-        self.assertEqual(result, "timeout"); self.assertIn("WHATSAPP_ENABLED", said[-1])
+        self.assertEqual(result, "timeout"); self.assertIn("WhatsApp ची एकही line", said[-1])
 
     def test_wa_log_since_strips_colours_and_only_reads_new_lines(self):
         with tempfile.TemporaryDirectory() as d:
