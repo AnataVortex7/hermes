@@ -46,6 +46,10 @@ try:                                      # Telegram /waqr command (WhatsApp QR 
     import wa_qr
 except Exception:  # noqa: BLE001
     wa_qr = None
+try:                                      # Telegram /waallow command (WhatsApp allow list, no restart), see wa_allow.py
+    import wa_allow
+except Exception:  # noqa: BLE001
+    wa_allow = None
 try:                                      # Telegram /log command (logs zip), see log_command.py
     import log_command
 except Exception:  # noqa: BLE001 - the proxy must start even if this optional file is missing
@@ -1463,6 +1467,11 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
                 log("/waqr command: sending the WhatsApp QR to Telegram")
                 self._reply_waqr_command(payload, client_wants_stream)
                 return
+            # "/waallow ..." typed in Telegram: edits the WhatsApp allow list live, the real LLM is never called.
+            if payload is not None and is_chat and wa_allow is not None and wa_allow.is_command(payload):
+                log("/waallow command")
+                self._reply_waallow_command(payload, client_wants_stream)
+                return
             if payload is not None and is_chat:
                 try:
                     reset_task_on_fresh_session(payload)
@@ -1511,6 +1520,22 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
             log(f"/waqr failed: {exc!r}")
             text = f"❌ /waqr फेल: {exc!r}"[:300]
         comp = {"id": "chatcmpl-waqrcmd", "object": "chat.completion", "model": str(payload.get("model") or ""),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
+        self._sse_open = False
+        self._client_gone = False
+        if as_stream:
+            self._send_sse(comp)
+        else:
+            self._send_json(200, comp)
+
+    def _reply_waallow_command(self, payload, as_stream):
+        try:
+            text = wa_allow.run_command(wa_allow.last_user_text(payload) or "")
+        except Exception as exc:  # noqa: BLE001
+            log(f"/waallow failed: {exc!r}")
+            text = f"❌ /waallow फेल: {exc!r}"[:300]
+        comp = {"id": "chatcmpl-waallowcmd", "object": "chat.completion", "model": str(payload.get("model") or ""),
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
         self._sse_open = False

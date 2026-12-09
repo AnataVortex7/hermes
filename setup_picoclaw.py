@@ -59,6 +59,7 @@ The model can change between turns, so long jobs keep their plan in {{WORKSPACE}
   port 1-32767 are published to the owner's Tailscale automatically (`tsports list`); never publish ports yourself.
   Dashboards show real data only.
 - WhatsApp link ("whatsapp connect", QR): run `waqr` - it sends the QR as photos to Telegram and the owner scans it. Never touch channel config.
+- WhatsApp allow list: the owner manages it from Telegram with `/waallow add <number>` / `/waallow remove <number>` / `/waallow` (no restart). Never edit config.json for it.
 - RAM is tiny: a watchdog kills the job that pushes RAM over ~91%. After a `[hermes-ram-guard]` message do not repeat that
   command - use a lighter way (requests instead of a browser, chunks, one heavy job at a time). Before heavy work run `ramguard status`.
 {BLOCK_END}
@@ -99,7 +100,10 @@ def whatsapp_channel():
     if ver and "whatsapp" not in ver and os.environ.get("WHATSAPP_FORCE", "") != "1":
         return None, (f"WHATSAPP_ENABLED is set but this PicoClaw build ({ver}) has no WhatsApp native support "
                       "(the source build with -tags whatsapp_native failed). WhatsApp stays OFF - check the image build log.")
-    allow = [u.strip() for u in os.environ.get("WHATSAPP_ALLOW_FROM", "").split(",") if u.strip()]
+    # PicoClaw matches the sender's FULL id (919876543210@s.whatsapp.net / 123@lid) exactly, so a bare number never matched.
+    # wa_allow turns numbers into full ids, adds known @lid ids and merges numbers added with /waallow (whatsapp_allow.json).
+    import wa_allow
+    allow = wa_allow.expand_allow_list(os.environ.get("WHATSAPP_ALLOW_FROM", ""))
     if not allow:
         return None, ("WHATSAPP_ENABLED is set but WHATSAPP_ALLOW_FROM is empty. An empty list would let ANYONE who messages "
                       "this WhatsApp number run commands, so WhatsApp stays OFF. Set WHATSAPP_ALLOW_FROM=<number or id>[,..].")

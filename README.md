@@ -408,7 +408,7 @@ Enable (env vars):
 | Variable | Notes |
 |---|---|
 | `WHATSAPP_ENABLED=1` | turns the channel on |
-| `WHATSAPP_ALLOW_FROM` | **required**, comma separated sender ids (e.g. `919876543210`). PicoClaw treats an empty list as "everybody", and this agent can run commands, so with an empty list WhatsApp stays OFF |
+| `WHATSAPP_ALLOW_FROM` | **required**, comma separated numbers or ids (e.g. `919876543210`; expanded to full ids automatically, more can be added with `/waallow`). PicoClaw treats an empty list as "everybody", and this agent can run commands, so with an empty list WhatsApp stays OFF |
 | `WHATSAPP_SESSION_PATH` | optional; default `~/.picoclaw/workspace/whatsapp/` (synced to Drive, so you pair only once) |
 
 Pairing: after the deploy open the logs (Koyeb -> Logs); PicoClaw prints a QR code once. On the phone: WhatsApp -> Linked devices -> Link a device ->
@@ -430,6 +430,20 @@ web.whatsapp.com, else 3) a built-in fallback. The log shows `WhatsApp client ve
 `/tmp/wa_version.txt` (`WHATSAPP_VERSION_FILE`) at every boot (when `WHATSAPP_ENABLED=1`); the patched PicoClaw uses that file while it is < 24 h old.
 **Root causes fixed in the patch:** (1) whatsmeow's `SetWAVersion` never updated `BaseClientPayload.UserAgent.AppVersion`, so the OLD version kept going out on the wire even with a new one configured; the patch sets both. (2) `/reload` only restarts channels whose config hash changed, so it never started a new WhatsApp login; `/waqr` now creates `/tmp/whatsapp_relogin` (`WHATSAPP_RELOGIN_FILE`) which the patched channel manager consumes to force a stop/start of `whatsapp_native`. (3) `wa_version.py` reads web.whatsapp.com (`data-btmanifest`), then wppconnect's `versions.json`, then whatsmeow main.
 If `/waqr` still sees a 405 it picks the next newer version that was not rejected, writes it, reloads the gateway and retries (max 2 rounds).
+
+## WhatsApp allow list: full ids + `/waallow` (no restart)
+**Why WhatsApp -> agent was silent:** PicoClaw compares the sender's FULL id (`919876543210@s.whatsapp.net`, or `123456789@lid`) with
+`allow_from` by exact match, so a bare number never matched and the message was dropped without any log line (Telegram -> WhatsApp
+still worked, it does not use the allow list). Now `wa_allow.py` fixes that:
+- `WHATSAPP_ALLOW_FROM` may hold plain numbers (`919876543210`, `+91 98765 43210`, 10 digit Indian numbers get `91`, see
+  `WHATSAPP_DEFAULT_COUNTRY`) - `setup_picoclaw.py` turns them into full ids on every boot and adds the `@lid` id the linked session already knows.
+- **Telegram commands** (answered by `llm_proxy.py`, 0 tokens, `WA_ALLOW_COMMAND=0` = off):
+  `/waallow` (list), `/waallow add 9811111111, 9822222222`, `/waallow remove 9811111111`.
+  Saved in `workspace/whatsapp_allow.json` (backed up, merged with the env var on every boot; `remove` also works for env numbers),
+  `config.json` is patched and the gateway `/reload` is called -> only the WhatsApp channel restarts (same session, no QR, no container restart).
+  An empty list is never applied (empty = everybody).
+- If a message is still ignored, WhatsApp is using a `...@lid` id for that person: `/waallow add <lid>@lid`.
+- Tests: `python3 -m unittest tests.test_wa_allow`
 
 ## WhatsApp QR in Telegram (`/waqr`, `waqr`)
 Linking WhatsApp no longer needs you to watch the deploy log. Send **`/waqr`** to the bot (or tell the agent "whatsapp connect": it runs `waqr`).

@@ -107,7 +107,7 @@ def linked_jid():
         return None
 
 
-def gateway_reload():
+def gateway_reload(force_relogin=True):
     """POST /reload on the local PicoClaw gateway (restarts the channels -> new WhatsApp login). (ok, message)"""
     home = os.environ.get("PICOCLAW_HOME", os.path.join(HOME, ".picoclaw"))
     token, port = "", os.environ.get("PICOCLAW_HEALTH_PORT", "18790").strip() or "18790"
@@ -120,9 +120,11 @@ def gateway_reload():
         pass
     # PicoClaw's /reload only restarts channels whose config CHANGED; this file (read by the patched channel manager)
     # forces the WhatsApp channel to stop/start, i.e. a brand new QR login.
+    # (force_relogin=False: plain config reload, e.g. a changed allow list - the saved session is reused, no new QR.)
     try:
-        with open(os.environ.get("WHATSAPP_RELOGIN_FILE", "").strip() or "/tmp/whatsapp_relogin", "w", encoding="utf-8") as fh:
-            fh.write(str(time.time()))
+        if force_relogin:
+            with open(os.environ.get("WHATSAPP_RELOGIN_FILE", "").strip() or "/tmp/whatsapp_relogin", "w", encoding="utf-8") as fh:
+                fh.write(str(time.time()))
     except OSError:
         pass
     req = urllib.request.Request(f"http://127.0.0.1:{port}/reload", data=b"", method="POST")

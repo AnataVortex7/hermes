@@ -107,6 +107,7 @@ COPY notify.py /app/notify.py
 RUN pip install --no-cache-dir "qrcode[pil]"
 COPY log_command.py /app/log_command.py
 COPY wa_qr.py /app/wa_qr.py
+COPY wa_allow.py /app/wa_allow.py
 COPY wa_version.py /app/wa_version.py
 RUN chmod +x /app/start.sh
 
