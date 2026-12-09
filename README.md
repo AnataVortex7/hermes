@@ -445,6 +445,11 @@ still worked, it does not use the allow list). Now `wa_allow.py` fixes that:
 - If a message is still ignored, WhatsApp is using a `...@lid` id for that person: `/waallow add <lid>@lid`.
 - Tests: `python3 -m unittest tests.test_wa_allow`
 
+**WhatsApp "typing..." while the agent works.** PicoClaw v0.3.1's native WhatsApp channel had no typing indicator (only Telegram did), so
+you could not tell whether the agent was working. `patches/picoclaw-whatsapp-typing.patch` adds `StartTyping` to the channel
+(whatsmeow `SendChatPresence`, refreshed every 7 s, "paused" when the reply is sent, max 10 min); PicoClaw's base channel calls it for every inbound message.
+Applied together with the other WhatsApp patch (`PICOCLAW_WHATSAPP=on`); needs a redeploy (image rebuild).
+
 ## WhatsApp QR in Telegram (`/waqr`, `waqr`)
 Linking WhatsApp no longer needs you to watch the deploy log. Send **`/waqr`** to the bot (or tell the agent "whatsapp connect": it runs `waqr`).
 You get the QR as a **photo** in Telegram -> WhatsApp -> Linked devices -> Link a device -> scan. WhatsApp changes the QR about every 20 s: the new

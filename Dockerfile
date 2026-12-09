@@ -28,6 +28,8 @@ RUN mkdir -p /out; \
         if [ "$PICOCLAW_WHATSAPP" = "on" ]; then \
           git apply --check /patches/picoclaw-whatsapp-version.patch; \
           git apply /patches/picoclaw-whatsapp-version.patch; \
+          git apply --check /patches/picoclaw-whatsapp-typing.patch; \
+          git apply /patches/picoclaw-whatsapp-typing.patch; \
         fi; \
         echo ">> building picoclaw $PICOCLAW_VERSION with tags: $TAGS"; \
         go build -p 1 -tags "$TAGS" -ldflags "-s -w" -o /out/picoclaw ./cmd/picoclaw; \
