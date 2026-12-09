@@ -7,31 +7,19 @@ FROM docker.io/tailscale/tailscale:stable AS tailscale
 # Best effort: if cloning / patching / building fails (network, low build RAM) /out stays empty and the final image
 # simply keeps the plain release binary installed below (works for Telegram, but has NO WhatsApp - the startup log says so).
 FROM docker.io/library/golang:1.25-bookworm AS picobuild
-ARG PICOCLAW_VERSION=v0.3.1
-ARG PICOCLAW_PATCH=on
+ARG PICOCLAW_REPO=https://github.com/AnataVortex7/picoclaw.git
+ARG PICOCLAW_REF=v0.3.1-hermes.1
 ARG PICOCLAW_WHATSAPP=on
 ARG PICOCLAW_BUILD=on
-COPY patches/ /patches/
 ENV CGO_ENABLED=0 GOMEMLIMIT=1200MiB
 RUN mkdir -p /out; \
     if [ "$PICOCLAW_BUILD" = "on" ]; then \
       ( set -e; \
-        TAGS="goolm,stdjson"; SUFFIX=""; \
-        [ "$PICOCLAW_WHATSAPP" = "on" ] && TAGS="$TAGS,whatsapp_native" && SUFFIX="+whatsapp"; \
-        git clone --depth 1 --branch "$PICOCLAW_VERSION" https://github.com/sipeed/picoclaw.git /src; \
+        TAGS="goolm,stdjson"; SUFFIX="+summaryfix"; \
+        [ "$PICOCLAW_WHATSAPP" = "on" ] && TAGS="$TAGS,whatsapp_native" && SUFFIX="$SUFFIX+whatsapp"; \
+        git clone --depth 1 --branch "$PICOCLAW_REF" "$PICOCLAW_REPO" /src; \
         cd /src; \
-        if [ "$PICOCLAW_PATCH" = "on" ]; then \
-          git apply --check /patches/picoclaw-summary-fix.patch; \
-          git apply /patches/picoclaw-summary-fix.patch; \
-          SUFFIX="+summaryfix$SUFFIX"; \
-        fi; \
-        if [ "$PICOCLAW_WHATSAPP" = "on" ]; then \
-          git apply --check /patches/picoclaw-whatsapp-version.patch; \
-          git apply /patches/picoclaw-whatsapp-version.patch; \
-          git apply --check /patches/picoclaw-whatsapp-typing.patch; \
-          git apply /patches/picoclaw-whatsapp-typing.patch; \
-        fi; \
-        echo ">> building picoclaw $PICOCLAW_VERSION with tags: $TAGS"; \
+        echo ">> building picoclaw $PICOCLAW_REF with tags: $TAGS"; \
         go build -p 1 -tags "$TAGS" -ldflags "-s -w" -o /out/picoclaw ./cmd/picoclaw; \
         /out/picoclaw --help >/dev/null 2>&1 || true; \
         if [ "$PICOCLAW_WHATSAPP" = "on" ]; then \

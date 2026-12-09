@@ -155,8 +155,8 @@ EOF_PROFILE
 # Set TGBAK_URL and TGBAK_TOKEN as environment variables (Koyeb). The values after ":-" are only a FALLBACK that is used
 # when the variables are not set. A token written here is visible to everyone who can read this repo - once the env vars
 # are set on Koyeb, delete the token from this file.
-export TGBAK_URL="${TGBAK_URL:-https://dangerous-pet-mpsc-7c9b4b98.koyeb.app}"
-export TGBAK_TOKEN="${TGBAK_TOKEN:-bk_tok_7c4db876a053328cb360865912753639}"
+export TGBAK_URL="${TGBAK_URL:-}"
+export TGBAK_TOKEN="${TGBAK_TOKEN:-}"
 export TGBAK_NAME="${TGBAK_NAME:-hermes-state.tar.gz}"
 TG_OK=0
 if [ -n "$TGBAK_URL" ] && [ -n "$TGBAK_TOKEN" ] && [ -f /app/tg_backup.py ] && command -v tgbak >/dev/null 2>&1; then
