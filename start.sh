@@ -43,6 +43,11 @@ fi
 BOOT_TS=$(date +%s)
 notify() { python3 /app/notify.py "$1" >/dev/null 2>&1 || true; }
 
+# Which PicoClaw commit is in this image, and is it the latest on the fork? -> log + Telegram (background, never blocks the boot)
+if [ -f /app/picoclaw_build_info.py ]; then
+  ( timeout 90 python3 /app/picoclaw_build_info.py --notify 2>&1 | sed 's/^/>> /' ) &
+fi
+
 run_logged() {
   local logfile="$1"
   shift

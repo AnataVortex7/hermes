@@ -3,7 +3,7 @@ FROM docker.io/tailscale/tailscale:stable AS tailscale
 # PicoClaw built from source with:
 #   * WhatsApp NATIVE support (-tags whatsapp_native, whatsmeow in-process, pure Go - no CGO needed). The official release
 #     binaries do NOT contain it (docs/guides/chat-apps.md: "build with -tags whatsapp_native").
-#   * our summarisation fix (patches/picoclaw-summary-fix.patch) while PICOCLAW_PATCH=on.
+#   * our own changes (summary fix, /log /waqr /waallow commands, WhatsApp QR/version hooks) - they live in the fork.
 # Best effort: if cloning / patching / building fails (network, low build RAM) /out stays empty and the final image
 # simply keeps the plain release binary installed below (works for Telegram, but has NO WhatsApp - the startup log says so).
 FROM docker.io/library/golang:1.25-bookworm AS picobuild
@@ -17,14 +17,22 @@ ENV CGO_ENABLED=0 GOMEMLIMIT=1200MiB
 ARG PICOCLAW_REPO=AnataVortex7/picoclaw
 ARG PICOCLAW_REF=hermes
 ADD https://github.com/${PICOCLAW_REPO}/archive/${PICOCLAW_REF}.tar.gz /tmp/picoclaw-src.tar.gz
-RUN mkdir -p /src && tar -xzf /tmp/picoclaw-src.tar.gz -C /src --strip-components=1 && rm -f /tmp/picoclaw-src.tar.gz
+# Record WHICH commit this is: GitHub puts the commit sha into the tarball header (git get-tar-commit-id), details come from
+# the API (best effort). picoclaw_build_info.py reports it at boot (log + Telegram) and compares it with the fork's latest.
+RUN set -e; mkdir -p /src /out; \
+    (gzip -dc /tmp/picoclaw-src.tar.gz | git get-tar-commit-id > /out/commit 2>/dev/null) || : > /out/commit; \
+    tar -xzf /tmp/picoclaw-src.tar.gz -C /src --strip-components=1; rm -f /tmp/picoclaw-src.tar.gz; \
+    SHA="$(cat /out/commit)"; \
+    if [ -n "$SHA" ]; then curl -fsS -m 20 -H "Accept: application/vnd.github+json" \
+         "https://api.github.com/repos/${PICOCLAW_REPO}/commits/${SHA}" -o /out/commit.json || rm -f /out/commit.json; fi; \
+    echo ">> PicoClaw source: ${PICOCLAW_REPO}@${PICOCLAW_REF} commit ${SHA:-unknown}"
 RUN mkdir -p /out; \
     if [ "$PICOCLAW_BUILD" = "on" ]; then \
       ( set -e; \
         TAGS="goolm,stdjson"; SUFFIX="+summaryfix"; \
         [ "$PICOCLAW_WHATSAPP" = "on" ] && TAGS="$TAGS,whatsapp_native" && SUFFIX="$SUFFIX+whatsapp"; \
         cd /src; \
-        echo ">> building picoclaw (vendored ./picoclaw) with tags: $TAGS"; \
+        echo ">> building picoclaw (fork source) with tags: $TAGS"; \
         go build -p 1 -tags "$TAGS" -ldflags "-s -w" -o /out/picoclaw ./cmd/picoclaw; \
         /out/picoclaw --help >/dev/null 2>&1 || true; \
         if [ "$PICOCLAW_WHATSAPP" = "on" ]; then \
@@ -35,6 +43,9 @@ RUN mkdir -p /out; \
     else echo "PICOCLAW_BUILD=$PICOCLAW_BUILD - skipping the source build"; fi
 
 FROM python:3.10-slim
+
+ARG PICOCLAW_REPO=AnataVortex7/picoclaw
+ARG PICOCLAW_REF=hermes
 
 # Install tools + libatomic1 (Node.js साठी)
 RUN apt-get update && apt-get install -y curl git sudo bash unzip libatomic1 ca-certificates && \
@@ -58,13 +69,19 @@ RUN set -e; \
     rm -rf /tmp/pc; echo "$PICOCLAW_VERSION" > /etc/picoclaw-version; \
     picoclaw --help >/dev/null 2>&1 || true
 
-# Swap in the source-built binary when the picobuild stage produced one.
+# Swap in the source-built binary when the picobuild stage produced one. /etc/picoclaw-build/ = what picoclaw_build_info.py reports.
 COPY --from=picobuild /out/ /tmp/picoclaw-patched/
-RUN if [ -x /tmp/picoclaw-patched/picoclaw ]; then \
+RUN mkdir -p /etc/picoclaw-build; \
+    echo "${PICOCLAW_REPO}" > /etc/picoclaw-build/repo; echo "${PICOCLAW_REF}" > /etc/picoclaw-build/ref; \
+    date -u +%Y-%m-%dT%H:%M:%SZ > /etc/picoclaw-build/built_at; \
+    if [ -x /tmp/picoclaw-patched/picoclaw ]; then \
       install -m 0755 /tmp/picoclaw-patched/picoclaw /usr/local/bin/picoclaw; \
       echo "${PICOCLAW_VERSION}$(cat /tmp/picoclaw-patched/suffix 2>/dev/null)" > /etc/picoclaw-version; \
-      echo "Using SOURCE-BUILT PicoClaw $(cat /etc/picoclaw-version)"; \
-    else echo "Using plain release PicoClaw ${PICOCLAW_VERSION} (no WhatsApp native, no summary fix)"; fi; \
+      echo fork > /etc/picoclaw-build/source; \
+      cp /tmp/picoclaw-patched/commit /tmp/picoclaw-patched/commit.json /etc/picoclaw-build/ 2>/dev/null || true; \
+      echo "Using SOURCE-BUILT PicoClaw $(cat /etc/picoclaw-version) commit $(cat /etc/picoclaw-build/commit 2>/dev/null)"; \
+    else echo release > /etc/picoclaw-build/source; \
+      echo "Using plain release PicoClaw ${PICOCLAW_VERSION} (no WhatsApp native, no summary fix)"; fi; \
     rm -rf /tmp/picoclaw-patched
 
 # Playwright + Chromium, baked into the image (so it survives restarts).
@@ -99,6 +116,7 @@ COPY start.sh /app/start.sh
 COPY setup_picoclaw.py /app/setup_picoclaw.py
 COPY llm_proxy.py /app/llm_proxy.py
 COPY notify.py /app/notify.py
+COPY picoclaw_build_info.py /app/picoclaw_build_info.py
 RUN pip install --no-cache-dir "qrcode[pil]"
 COPY log_command.py /app/log_command.py
 COPY wa_qr.py /app/wa_qr.py
