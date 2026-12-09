@@ -10,8 +10,14 @@ FROM docker.io/library/golang:1.25-bookworm AS picobuild
 ARG PICOCLAW_WHATSAPP=on
 ARG PICOCLAW_BUILD=on
 ENV CGO_ENABLED=0 GOMEMLIMIT=1200MiB
-# PicoClaw source lives in this repo (./picoclaw): every push that changes it rebuilds the binary - no tags, no clone.
-COPY picoclaw/ /src/
+# PicoClaw source comes from OUR FORK (default branch: hermes), downloaded at build time - nothing is vendored in this repo.
+# Push your changes to AnataVortex7/picoclaw @ hermes, then just redeploy: the downloaded tarball content changes, so the
+# layer cache is invalidated and the binary is rebuilt. (If your platform still reuses an old layer, use "Clear build cache
+# & deploy", or pin an exact commit: --build-arg PICOCLAW_REF=<commit-sha>.) The fork must be PUBLIC.
+ARG PICOCLAW_REPO=AnataVortex7/picoclaw
+ARG PICOCLAW_REF=hermes
+ADD https://github.com/${PICOCLAW_REPO}/archive/${PICOCLAW_REF}.tar.gz /tmp/picoclaw-src.tar.gz
+RUN mkdir -p /src && tar -xzf /tmp/picoclaw-src.tar.gz -C /src --strip-components=1 && rm -f /tmp/picoclaw-src.tar.gz
 RUN mkdir -p /out; \
     if [ "$PICOCLAW_BUILD" = "on" ]; then \
       ( set -e; \
