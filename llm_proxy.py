@@ -1527,6 +1527,11 @@ if TYPING is not None and os.environ.get("STATUS_MESSAGE", "1").strip() != "0":
 _chat_trackers = {}
 _chat_trackers_lock = threading.Lock()
 PER_CHAT_TRACKERS = os.environ.get("HERMES_PER_CHAT_STATUS", "1").strip() != "0"
+# A job that comes from WhatsApp (or any non-Telegram channel) used to show its "Agent is working" status in the owner's
+# TELEGRAM chat, mixed with whatever the Telegram chat was doing. The proxy has no way to post into WhatsApp (WhatsApp shows its
+# own native "typing..." from PicoClaw), so by default such jobs get no status/typing here. HERMES_OTHER_CHANNEL_STATUS=telegram
+# brings the old behaviour back (status of every channel in the owner's Telegram chat).
+OTHER_CHANNEL_STATUS = os.environ.get("HERMES_OTHER_CHANNEL_STATUS", "off").strip().lower()
 _TG_CHAT_RE = re.compile(r"^\s*(-?\d+)")
 
 
@@ -1543,6 +1548,9 @@ def trackers_for(payload):
     """(typing_keeper, status_message) for this request: the chat's own pair, else the default TYPING / STATUS."""
     if TYPING is None or not PER_CHAT_TRACKERS:
         return TYPING, STATUS
+    info = session_info(payload)
+    if info and info[0].lower() != "telegram" and OTHER_CHANNEL_STATUS != "telegram":
+        return None, None          # WhatsApp & co: the proxy cannot post there, so no status/typing (see OTHER_CHANNEL_STATUS)
     cid = telegram_chat_id(payload)
     if not cid:
         return TYPING, STATUS

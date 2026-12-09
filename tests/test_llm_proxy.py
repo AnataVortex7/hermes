@@ -688,7 +688,10 @@ class ProxyTests(unittest.TestCase):
         n = self.mod.trackers_for({"messages": [{"role": "system", "content": "sys"}]})
         self.assertIs(a[0], b[0])
         self.assertIsNot(a[0], c[0])
-        self.assertIs(w[0], self.mod.TYPING)
+        self.assertEqual(w, (None, None))                     # WhatsApp: no status in the Telegram chat
+        self.mod.OTHER_CHANNEL_STATUS = "telegram"
+        self.addCleanup(setattr, self.mod, "OTHER_CHANNEL_STATUS", "off")
+        self.assertIs(self.mod.trackers_for({"messages": [self._sys("whatsapp", "9@s.whatsapp.net")]})[0], self.mod.TYPING)
         self.assertIs(n[0], self.mod.TYPING)
         self.assertEqual(self.mod.telegram_chat_id({"messages": [self._sys("telegram", "-1001/77")]}), "-1001")
 

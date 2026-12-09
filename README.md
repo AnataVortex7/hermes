@@ -503,3 +503,9 @@ If the prompt has no Current Session block, the old `tasks/current.md` is used. 
   (`agent:cron-<jobid>-<uuid>`) or a heartbeat then gets its own plan file `tasks/current-<channel>-<chat>-cron-<jobid>.md` / `-heartbeat.md`
   (same file for every run of one cron job), so it can no longer overwrite or archive the owner's job in the same chat. Without the `Session:`
   line everything still works as before (the 90 s idle rule protects the plan). The reminder prints the exact path; USER.md tells the model to use it.
+* **No cross-channel status.** A WhatsApp (or other non-Telegram) job no longer shows its "Agent is working" message in the owner's Telegram chat
+  (it was mixed with the Telegram job's status). The proxy cannot post into WhatsApp, which has its own native "typing..." from PicoClaw.
+  `HERMES_OTHER_CHANNEL_STATUS=telegram` restores the old behaviour.
+* **Progress messages in every chat.** USER.md protocol (rule 4): for jobs with a task file the agent sends one short `message` after each tick
+  ("R3/8 done: ... Now: R4 ...") and before a long command ("Now: ... ~X min"). Works on every channel (WhatsApp has no proxy status message),
+  costs ~60 tokens of USER.md per request. Remove the "Progress" lines in `setup_picoclaw.py` to switch it off.
