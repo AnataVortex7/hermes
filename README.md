@@ -499,3 +499,7 @@ If the prompt has no Current Session block, the old `tasks/current.md` is used. 
   history-less request that comes within `LLM_TASK_RESET_IDLE_SECS` (90 s) of another request of the same chat (cron firing during a job).
   The reminder now names the exact task file of the chat, so a model that misspells the file name is still guarded. If a prompt carries
   several `Channel/Chat ID` blocks the LAST one (the dynamic part) is used.
+* **Session key (needs the patched PicoClaw fork).** The fork now prints `Session: <key>` under `Chat ID` in the system prompt. A cron run
+  (`agent:cron-<jobid>-<uuid>`) or a heartbeat then gets its own plan file `tasks/current-<channel>-<chat>-cron-<jobid>.md` / `-heartbeat.md`
+  (same file for every run of one cron job), so it can no longer overwrite or archive the owner's job in the same chat. Without the `Session:`
+  line everything still works as before (the 90 s idle rule protects the plan). The reminder prints the exact path; USER.md tells the model to use it.

@@ -24,10 +24,11 @@ the real error, fix the cause, retry; report only when it works or you are truly
   Never delete the workspace, those folders or the user's data unless asked.
 
 ## OPERATING PROTOCOL (authoritative, every request, any topic)
-The model can change between turns, so long jobs keep their plan in the TASK FILE OF THIS CHAT:
-{{WORKSPACE}}/tasks/current-<Channel>-<Chat ID>.md (values from "Current Session" in your system prompt, e.g.
-current-telegram-123456.md or current-telegram--100987.md; any char other than letters, digits . _ - becomes _). Every chat/group/gateway has its own file; never read or edit another chat's.
-Below, "current.md" means that file (no Current Session shown -> tasks/current.md).
+The model can change between turns, so long jobs keep their plan in the TASK FILE OF THIS CHAT. Its exact path is printed in
+the [hermes-reminder] line of every message: use exactly that path. (Rule behind it: {{WORKSPACE}}/tasks/current-<Channel>-<Chat ID>.md
+from "Current Session" in your system prompt; characters other than letters, digits . _ - become _; a cron or heartbeat run
+adds its own suffix, e.g. -cron-<jobid>.) Never read or edit another chat's or job's file.
+Below, "current.md" means that file (no path given and no Current Session shown -> tasks/current.md).
 
 1. Split the request into REQUIREMENTS (everything asked, every constraint); add what the user adds later. Ambiguous?
    Look first (files, logs, memory); if it still matters ask ONE short question, else pick the likeliest reading and state it.

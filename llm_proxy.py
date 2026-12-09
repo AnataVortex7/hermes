@@ -431,28 +431,40 @@ _TASK_DONE_RE = re.compile(r"status\s*:?\s*\**\s*(done|blocked|waiting|cancel|pa
 # every chat (Telegram DM, a group, WhatsApp...) gets its own tasks/current-<channel>-<chatid>.md. Without this, all chats
 # shared ONE tasks/current.md: a new group saw (and "continued") another chat's job, and a fresh conversation in chat B
 # archived the plan chat A was still working on. No session info in the prompt -> the old shared tasks/current.md.
-_SESSION_RE = re.compile(r"Channel:[ \t]*(\S+)[ \t]*\r?\n[ \t]*Chat ID:[ \t]*(\S+)")
+_SESSION_RE = re.compile(r"Channel:[ \t]*(\S+)[ \t]*\r?\n[ \t]*Chat ID:[ \t]*(\S+)(?:[ \t]*\r?\n[ \t]*Session:[ \t]*(\S+))?")
+_CRON_SESSION_RE = re.compile(r"^agent:cron-(.+?)(?:-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$", re.I)
 
 
-class _Hit:
-    """The last 'Channel: / Chat ID:' pair of a system prompt (the dynamic part comes after USER.md and memory)."""
-    def __init__(self, channel, chat):
-        self._g = (None, channel, chat)
-
-    def group(self, i):
-        return self._g[i]
-
-
-def session_slug(payload):
-    """'telegram--1001234' style id of the chat this request belongs to, or '' if the prompt does not say."""
+def session_info(payload):
+    """(channel, chat_id, session_key) from the LAST 'Current Session' block of the system prompt (the dynamic part comes
+    after USER.md and memory), or None. session_key is '' when the fork does not print the 'Session:' line."""
     msgs = payload.get("messages") if isinstance(payload, dict) else None
     for m in (msgs if isinstance(msgs, list) else []):
         if isinstance(m, dict) and m.get("role") in ("system", "developer"):
             hits = _SESSION_RE.findall(_message_text(m))
             if hits:
-                hit = _Hit(*hits[-1])
-                return re.sub(r"[^A-Za-z0-9_.-]", "_", f"{hit.group(1)}-{hit.group(2)}")[:80]
-    return ""
+                return hits[-1][0], hits[-1][1], hits[-1][2]
+    return None
+
+
+def background_job_key(session_key):
+    """'cron-<jobid>' for a cron run (its session key is agent:cron-<jobid>-<uuid>), 'heartbeat' for heartbeat checks, else ''.
+    The uuid is dropped so every run of one cron job uses the same task file."""
+    if session_key == "heartbeat":
+        return "heartbeat"
+    hit = _CRON_SESSION_RE.match(session_key or "")
+    return "cron-" + hit.group(1) if hit and (session_key or "").lower().startswith("agent:cron-") else ""
+
+
+def session_slug(payload):
+    """'telegram--1001234' style id of the chat this request belongs to ('' if the prompt does not say). A cron / heartbeat
+    run in that chat gets '-cron-<jobid>' appended, so it never shares a plan file with the owner's own job."""
+    info = session_info(payload)
+    if not info:
+        return ""
+    channel, chat, session = info
+    base = f"{channel}-{chat}" + (f"-{background_job_key(session)}" if background_job_key(session) else "")
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", base)[:100]
 
 
 def task_rel(payload=None):
@@ -1520,15 +1532,11 @@ _TG_CHAT_RE = re.compile(r"^\s*(-?\d+)")
 
 def telegram_chat_id(payload):
     """Numeric Telegram chat id of this request, or '' (other channel / no session info). 'id/topic' keeps only the id."""
-    msgs = payload.get("messages") if isinstance(payload, dict) else None
-    for m in (msgs if isinstance(msgs, list) else []):
-        if isinstance(m, dict) and m.get("role") in ("system", "developer"):
-            hits = _SESSION_RE.findall(_message_text(m))
-            if hits:
-                hit = _Hit(*hits[-1])
-                num = _TG_CHAT_RE.match(hit.group(2))
-                return num.group(1) if hit.group(1).lower() == "telegram" and num else ""
-    return ""
+    info = session_info(payload)
+    if not info:
+        return ""
+    num = _TG_CHAT_RE.match(info[1])
+    return num.group(1) if info[0].lower() == "telegram" and num else ""
 
 
 def trackers_for(payload):

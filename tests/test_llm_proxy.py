@@ -742,6 +742,31 @@ class ProxyTests(unittest.TestCase):
         msg = {"role": "system", "content": "notes: Channel: fake\nChat ID: 1\n...\n## Current Session\nChannel: telegram\nChat ID: 7"}
         self.assertEqual(self.mod.task_rel({"messages": [msg]}), "tasks/current-telegram-7.md")
 
+    # ---- Session: line (fork prints the session key): cron / heartbeat runs get their own plan file
+    @staticmethod
+    def _sys_s(channel, chat, session):
+        return {"role": "system", "content": f"x\n\n## Current Session\nChannel: {channel}\nChat ID: {chat}\nSession: {session}\n\n## Current Sender\nme"}
+
+    def test_cron_and_heartbeat_runs_have_their_own_task_file(self):
+        rel = lambda sess: self.mod.task_rel({"messages": [self._sys_s("telegram", "123", sess)]})
+        self.assertEqual(rel("agent:main:telegram:direct:123"), "tasks/current-telegram-123.md")        # main job: unchanged
+        self.assertEqual(rel("agent:cron-ab12-0f8fad5b-d9cb-469f-a165-70867728950e"), "tasks/current-telegram-123-cron-ab12.md")
+        self.assertEqual(rel("agent:cron-ab12-11111111-2222-3333-4444-555555555555"), "tasks/current-telegram-123-cron-ab12.md")  # same job, next run
+        self.assertEqual(rel("heartbeat"), "tasks/current-telegram-123-heartbeat.md")
+        self.assertEqual(self.mod.telegram_chat_id({"messages": [self._sys_s("telegram", "123", "agent:cron-x-1")]}), "123")
+
+    def test_cron_run_does_not_touch_main_plan(self):
+        self._task_ws("")
+        tasks = os.path.join(self._ws(), "tasks")
+        main = os.path.join(tasks, "current-telegram-123.md")
+        with open(main, "w", encoding="utf-8") as fh:
+            fh.write(self.OLD_TASK)
+        SCRIPT.append(sse(*text_chunks("cron done ✅")))
+        self.call([self._sys_s("telegram", "123", "agent:cron-ab12-0f8fad5b-d9cb-469f-a165-70867728950e"),
+                   {"role": "user", "content": "check disk"}])
+        self.assertTrue(os.path.exists(main))
+        self.assertIn("current-telegram-123-cron-ab12.md", SEEN[0]["messages"][-1]["content"])      # model is told its own path
+
     def test_strong_reminder_and_guard_say_tick_now_and_never_redo(self):
         strong = self.mod.reminder_text(True)
         self.assertIn("IMMEDIATELY", strong)
