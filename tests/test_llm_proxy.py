@@ -153,6 +153,9 @@ class ProxyTests(unittest.TestCase):
         SCRIPT.clear()
         SEEN.clear()
         self.mod._state.update(last_model="", last_was_bad=False)
+        self.mod._chat_state.clear()
+        self.mod._chat_seen.clear()
+        self.mod.TASK_RESET_IDLE_SECS = 0          # tests start /clear conversations back to back
         # speed: the guard sleeps 1s between semantic retries
         self.mod.time.sleep = lambda s: None
 
@@ -288,8 +291,8 @@ class ProxyTests(unittest.TestCase):
         ])
         self.call(self.msg("first"))
         self.call(self.msg("second"))
-        self.assertNotIn("tasks/current.md", SEEN[0]["messages"][-1]["content"])
-        self.assertIn("/ws/tasks/current.md", SEEN[1]["messages"][-1]["content"])
+        self.assertNotIn("Keep the checklist in", SEEN[0]["messages"][-1]["content"])
+        self.assertIn("Keep the checklist in /ws/tasks/current.md", SEEN[1]["messages"][-1]["content"])
 
     def test_no_tools_no_stall_retry(self):
         SCRIPT.append(sse(*text_chunks("Let me think:")))
@@ -607,6 +610,137 @@ class ProxyTests(unittest.TestCase):
         SCRIPT.append(sse(*text_chunks("ok ✅")))
         self.call([{"role": "system", "content": "sys"}, {"role": "user", "content": "new job please"}])
         self.assertTrue(os.path.exists(os.path.join(self._ws(), "tasks", "current.md")))
+
+    # ---- one task file per chat (Telegram DM, group, WhatsApp...) - chats must not touch each other's plan
+    @staticmethod
+    def _sys(channel, chat):
+        return {"role": "system", "content": f"You are PicoClaw.\n\n## Current Session\nChannel: {channel}\nChat ID: {chat}"}
+
+    def test_task_file_is_per_chat(self):
+        self.assertEqual(self.mod.task_rel({"messages": [self._sys("telegram", "-1001")]}), "tasks/current-telegram--1001.md")
+        self.assertEqual(self.mod.task_rel({"messages": [self._sys("whatsapp", "9190@s.whatsapp.net")]}),
+                         "tasks/current-whatsapp-9190_s.whatsapp.net.md")
+        self.assertEqual(self.mod.task_rel({"messages": [{"role": "system", "content": "sys"}]}), "tasks/current.md")
+
+    def test_new_chat_does_not_archive_or_see_other_chats_task(self):
+        self._task_ws("")
+        tasks = os.path.join(self._ws(), "tasks")
+        other = os.path.join(tasks, "current-telegram-111.md")
+        with open(other, "w", encoding="utf-8") as fh:
+            fh.write(self.OLD_TASK)
+        SCRIPT.append(sse(*text_chunks("hello from the new group ✅")))
+        self.call([self._sys("telegram", "-222"), {"role": "user", "content": "hi"}])
+        self.assertTrue(os.path.exists(other))                                   # chat 111 keeps its job
+        self.assertEqual(self.mod.open_task_items(payload={"messages": [self._sys("telegram", "-222")]}), [])
+        self.assertEqual(self.mod.open_task_items(payload={"messages": [self._sys("telegram", "111")]}), ["- [ ] R2 fix parser"])
+
+    def test_clear_archives_only_that_chats_file(self):
+        self._task_ws("")
+        tasks = os.path.join(self._ws(), "tasks")
+        for n in ("telegram-111", "telegram-222"):
+            with open(os.path.join(tasks, f"current-{n}.md"), "w", encoding="utf-8") as fh:
+                fh.write(self.OLD_TASK)
+        SCRIPT.append(sse(*text_chunks("ok ✅")))
+        self.call([self._sys("telegram", "111"), {"role": "user", "content": "new job"}])
+        self.assertFalse(os.path.exists(os.path.join(tasks, "current-telegram-111.md")))
+        self.assertTrue(os.path.exists(os.path.join(tasks, "current-telegram-222.md")))
+
+    # ---- long tool call: the guard must still work after > 45 min without the file being touched
+    def test_guard_still_fires_after_a_tool_that_ran_longer_than_45_min(self):
+        self._task_ws(self.OLD_TASK, age=3 * 3600)
+        SCRIPT.extend([sse(*text_chunks(self.SUMMARY)), sse(*tool_chunks([(0, "c2", "exec", "{}")]))])
+        self.call([{"role": "system", "content": "sys"}] + self.MID)
+        self.assertEqual(len(SEEN), 2)                                   # re-asked instead of ending the job
+        # ...but a stale file never nags on a plain new user message
+        SEEN.clear(); SCRIPT.append(sse(*text_chunks(self.SUMMARY)))
+        self.call([{"role": "system", "content": "sys"}, {"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
+                   {"role": "user", "content": "thanks, what is 2+2?"}])
+        self.assertEqual(len(SEEN), 1)
+
+    def test_thin_evidence_items_listed_in_nudge(self):
+        self._task_ws("# Task\nStatus: IN PROGRESS\n- [x] R1\n- [x] R2 read logs: found 3 errors in parser.log\n- [ ] R3 fix\n")
+        self.assertEqual(self.mod.thin_evidence_items(), ["- [x] R1"])
+        SCRIPT.extend([sse(*text_chunks(self.SUMMARY)), sse(*tool_chunks([(0, "c2", "exec", "{}")]))])
+        self.call([{"role": "system", "content": "sys"}] + self.MID)
+        self.assertIn("WITHOUT evidence: - [x] R1", SEEN[1]["messages"][-1]["content"])
+
+    def test_tool_turns_get_the_compact_reminder(self):
+        SCRIPT.extend([sse(*text_chunks("a ✅")), sse(*text_chunks("b ✅"))])
+        self.call([{"role": "user", "content": "hi"}])
+        self.call([{"role": "tool", "content": "exit 0", "tool_call_id": "1"}])
+        full, compact = SEEN[0]["messages"][-1]["content"], SEEN[1]["messages"][-1]["content"]
+        self.assertIn("[hermes-reminder]", compact)
+        self.assertLess(len(compact), len(full) // 2 + 60)
+
+    # ---- one typing keeper + status message per Telegram chat
+    def test_trackers_are_per_telegram_chat(self):
+        calls = []
+        os.environ["TELEGRAM_BOT_TOKEN"] = "T"
+        self.mod.TYPING = self.mod.TypingKeeper(lambda: None, interval=5, max_idle=5, linger=0.05)
+        self.mod.STATUS = None
+        for attr in ("TYPING", "STATUS"):
+            self.addCleanup(setattr, self.mod, attr, None)
+        self.mod._chat_trackers.clear()
+        a = self.mod.trackers_for({"messages": [self._sys("telegram", "-1001")]})
+        b = self.mod.trackers_for({"messages": [self._sys("telegram", "-1001/77")]})     # forum topic -> same chat
+        c = self.mod.trackers_for({"messages": [self._sys("telegram", "42")]})
+        w = self.mod.trackers_for({"messages": [self._sys("whatsapp", "999@s.whatsapp.net")]})
+        n = self.mod.trackers_for({"messages": [{"role": "system", "content": "sys"}]})
+        self.assertIs(a[0], b[0])
+        self.assertIsNot(a[0], c[0])
+        self.assertIs(w[0], self.mod.TYPING)
+        self.assertIs(n[0], self.mod.TYPING)
+        self.assertEqual(self.mod.telegram_chat_id({"messages": [self._sys("telegram", "-1001/77")]}), "-1001")
+
+    def test_two_chats_working_at_once_keep_separate_trackers_and_task_files(self):
+        import threading
+        self._task_ws("")
+        tasks = os.path.join(self._ws(), "tasks")
+        for n in ("telegram-111", "telegram-222"):
+            with open(os.path.join(tasks, f"current-{n}.md"), "w", encoding="utf-8") as fh:
+                fh.write(self.OLD_TASK)
+        os.environ["TELEGRAM_BOT_TOKEN"] = "T"
+        self.mod.TYPING = self.mod.TypingKeeper(lambda: None, interval=5, max_idle=5, linger=0.05)
+        self.addCleanup(setattr, self.mod, "TYPING", None)
+        self.mod._chat_trackers.clear()
+        SCRIPT.extend([sse(*tool_chunks([(0, "c1", "exec", "{}")]))] * 2)
+        errs = []
+        def run(chat):
+            try:
+                self.call([self._sys("telegram", chat)] + self.MID)
+            except Exception as exc:  # noqa: BLE001
+                errs.append(exc)
+        ts = [threading.Thread(target=run, args=(c,)) for c in ("111", "222")]
+        [t.start() for t in ts]; [t.join(30) for t in ts]
+        self.assertEqual(errs, [])
+        self.assertEqual(set(self.mod._chat_trackers), {"111", "222"})
+        self.assertIsNot(self.mod._chat_trackers["111"][0], self.mod._chat_trackers["222"][0])
+        for n in ("telegram-111", "telegram-222"):                         # neither chat touched the other's plan
+            self.assertTrue(os.path.exists(os.path.join(tasks, f"current-{n}.md")))
+
+    # ---- a history-less request is not always /clear
+    def test_subagent_and_heartbeat_never_archive_the_plan(self):
+        for sysm, user in (("You are a subagent. Complete the given task independently.", "grep the logs"),
+                           ("sys", "# Heartbeat Check\n\nCurrent time: now\nHEARTBEAT_OK")):
+            self._task_ws(self.OLD_TASK)
+            SCRIPT.append(sse(*text_chunks("ok ✅")))
+            self.call([{"role": "system", "content": sysm}, {"role": "user", "content": user}])
+            self.assertTrue(os.path.exists(os.path.join(self._ws(), "tasks", "current.md")), user)
+
+    def test_fresh_request_right_after_another_one_in_same_chat_keeps_plan(self):      # cron firing during a job
+        self.mod.TASK_RESET_IDLE_SECS = 90
+        self._task_ws(self.OLD_TASK)
+        SCRIPT.extend([sse(*text_chunks("a ✅")), sse(*text_chunks("b ✅"))])
+        sysm = self._sys("telegram", "111")
+        self.call([sysm] + self.MID)                                           # the real job is active
+        with open(os.path.join(self._ws(), "tasks", "current-telegram-111.md"), "w", encoding="utf-8") as fh:
+            fh.write(self.OLD_TASK)
+        self.call([sysm, {"role": "user", "content": "scheduled: check disk"}])  # cron session: history-less
+        self.assertTrue(os.path.exists(os.path.join(self._ws(), "tasks", "current-telegram-111.md")))
+
+    def test_last_session_block_wins(self):
+        msg = {"role": "system", "content": "notes: Channel: fake\nChat ID: 1\n...\n## Current Session\nChannel: telegram\nChat ID: 7"}
+        self.assertEqual(self.mod.task_rel({"messages": [msg]}), "tasks/current-telegram-7.md")
 
     def test_strong_reminder_and_guard_say_tick_now_and_never_redo(self):
         strong = self.mod.reminder_text(True)

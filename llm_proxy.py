@@ -106,7 +106,8 @@ SLOW_STATUS = {408, 504, 524}                 # backend already waited a long ti
 RETRY_STATUS = {425, 429, 500, 502, 503}
 
 _state_lock = threading.Lock()
-_state = {"last_model": "", "last_was_bad": False}
+_state = {"last_model": "", "last_was_bad": False}     # fallback (no chat id in the prompt)
+_chat_state = {}                                         # per chat: {"last_model": ..., "last_was_bad": ...}
 
 
 LOGFILE = os.environ.get("LLM_PROXY_LOGFILE", "/tmp/stream_proxy.log")
@@ -420,14 +421,54 @@ def send_file_unexplained(payload, tool_calls):
 # open requirements. PicoClaw treats a text-only reply as "turn finished" -> the job just stops. If we are in the
 # middle of work (last message is a tool result) and the live task file has unchecked items, ask once more.
 TASK_FRESH_SECS = _env_int("LLM_TASK_FRESH_SECS", 2700)      # ignore a stale task file (> 45 min old)
+# ...but when the request carries a TOOL RESULT the job is demonstrably running: one tool (build, download, long exec)
+# can take longer than 45 min without touching the file, and the guard must still work when it returns.
+TASK_FRESH_MID_JOB_SECS = _env_int("LLM_TASK_FRESH_MID_JOB_SECS", 21600)   # 6 h
 _TASK_DONE_RE = re.compile(r"status\s*:?\s*\**\s*(done|blocked|waiting|cancel|paused|complete)", re.I)
 
 
-def open_task_items(path=None):
+# One task file PER CHAT. PicoClaw puts "## Current Session / Channel: telegram / Chat ID: 123" into the system prompt, so
+# every chat (Telegram DM, a group, WhatsApp...) gets its own tasks/current-<channel>-<chatid>.md. Without this, all chats
+# shared ONE tasks/current.md: a new group saw (and "continued") another chat's job, and a fresh conversation in chat B
+# archived the plan chat A was still working on. No session info in the prompt -> the old shared tasks/current.md.
+_SESSION_RE = re.compile(r"Channel:[ \t]*(\S+)[ \t]*\r?\n[ \t]*Chat ID:[ \t]*(\S+)")
+
+
+class _Hit:
+    """The last 'Channel: / Chat ID:' pair of a system prompt (the dynamic part comes after USER.md and memory)."""
+    def __init__(self, channel, chat):
+        self._g = (None, channel, chat)
+
+    def group(self, i):
+        return self._g[i]
+
+
+def session_slug(payload):
+    """'telegram--1001234' style id of the chat this request belongs to, or '' if the prompt does not say."""
+    msgs = payload.get("messages") if isinstance(payload, dict) else None
+    for m in (msgs if isinstance(msgs, list) else []):
+        if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+            hits = _SESSION_RE.findall(_message_text(m))
+            if hits:
+                hit = _Hit(*hits[-1])
+                return re.sub(r"[^A-Za-z0-9_.-]", "_", f"{hit.group(1)}-{hit.group(2)}")[:80]
+    return ""
+
+
+def task_rel(payload=None):
+    slug = session_slug(payload) if payload else ""
+    return f"tasks/current-{slug}.md" if slug else "tasks/current.md"
+
+
+def task_path(payload=None):
+    return os.path.join(os.path.expanduser(WORKSPACE), *task_rel(payload).split("/"))
+
+
+def open_task_items(path=None, payload=None, fresh_secs=None):
     """Unchecked requirement lines of the live task file, or [] (no file / stale / DONE / BLOCKED / WAITING)."""
-    path = path or os.path.join(os.path.expanduser(WORKSPACE), "tasks", "current.md")
+    path = path or task_path(payload)
     try:
-        if time.time() - os.path.getmtime(path) > TASK_FRESH_SECS:
+        if time.time() - os.path.getmtime(path) > (fresh_secs or TASK_FRESH_SECS):
             return []
         with open(path, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
@@ -437,6 +478,25 @@ def open_task_items(path=None):
     if _TASK_DONE_RE.search(head):
         return []
     return [ln.strip() for ln in text.splitlines() if re.match(r"\s*[-*]\s*\[ \]", ln)]
+
+
+_DONE_LINE_RE = re.compile(r"\s*[-*]\s*\[[xX]\]\s*(.*)")
+
+
+def thin_evidence_items(path=None, payload=None):
+    """Ticked requirements ([x]) that carry no evidence (fewer than 4 words after the tick, e.g. '- [x] R1')."""
+    path = path or task_path(payload)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for ln in lines:
+        m = _DONE_LINE_RE.match(ln)
+        if m and len(m.group(1).split()) < 4:
+            out.append(ln.strip())
+    return out
 
 
 # After Telegram's /clear (PicoClaw wipes the chat history itself, the command never reaches us) the NEXT agent request
@@ -472,14 +532,15 @@ def wants_continue(text):
 
 
 def archive_task_file(path=None, label="cleared"):
-    """Move tasks/current.md to tasks/done/<time>-<label>.md. Returns the new path, or None if there was no file."""
-    path = path or os.path.join(os.path.expanduser(WORKSPACE), "tasks", "current.md")
+    """Move the task file to tasks/done/<time>-<label>.md. Returns the new path, or None if there was no file."""
+    path = path or task_path()
     if not os.path.isfile(path):
         return None
     done = os.path.join(os.path.dirname(path), "done")
     try:
         os.makedirs(done, exist_ok=True)
-        dest = os.path.join(done, time.strftime("%Y%m%d-%H%M%S") + f"-{label}.md")
+        stem = os.path.basename(path)[len("current"):-len(".md")]            # "" or "-telegram-123"
+        dest = os.path.join(done, time.strftime("%Y%m%d-%H%M%S") + f"{stem}-{label}.md")
         os.replace(path, dest)
         return dest
     except OSError as exc:
@@ -491,16 +552,47 @@ def archive_task_file(path=None, label="cleared"):
         return None
 
 
+# A history-less request is NOT always /clear: sub-agents, heartbeat checks and cron jobs also start with [system, ONE user
+# message] in the SAME chat while the owner's real job may be running or paused - archiving the plan then loses it.
+TASK_RESET_IDLE_SECS = _env_int("LLM_TASK_RESET_IDLE_SECS", 90)   # a fresh request this soon after another one is a side job
+_chat_seen = {}
+_chat_seen_lock = threading.Lock()
+
+
+def is_background_trigger(payload):
+    """Sub-agent ('You are a subagent...') or heartbeat ('# Heartbeat Check') request: never a user starting a new job."""
+    msgs = payload.get("messages") if isinstance(payload, dict) else None
+    for m in (msgs if isinstance(msgs, list) else []):
+        if not isinstance(m, dict):
+            continue
+        text = _message_text(m).lstrip()
+        if m.get("role") in ("system", "developer") and text.startswith("You are a subagent"):
+            return True
+        if m.get("role") == "user" and text.startswith("# Heartbeat Check"):
+            return True
+    return False
+
+
 def reset_task_on_fresh_session(payload, path=None):
-    """Start of a new conversation (after /clear): archive the old tasks/current.md unless the user says 'continue'."""
+    """Start of a new conversation (after /clear): archive the old task file unless the user says 'continue'.
+    Not for sub-agents / heartbeats, and not while another request of the same chat was served a moment ago (cron)."""
+    if not isinstance(payload, dict) or not payload.get("tools") or is_background_trigger(payload):
+        return None
+    key, now = session_slug(payload) or "-", time.time()
+    with _chat_seen_lock:
+        idle = now - _chat_seen.get(key, 0.0)
+        _chat_seen[key] = now
     if not TASK_RESET_ON_FRESH or not is_fresh_session(payload):
+        return None
+    if idle < TASK_RESET_IDLE_SECS:
+        log(f"history-less request {int(idle)}s after the previous one in this chat: plan kept (cron/side job, not /clear)")
         return None
     rest = [m for m in payload["messages"] if isinstance(m, dict) and m.get("role") not in ("system", "developer")]
     if wants_continue(_message_text(rest[0])):
         return None
-    dest = archive_task_file(path, "cleared")
+    dest = archive_task_file(path or task_path(payload), "cleared")
     if dest:
-        log(f"new conversation (history empty / after /clear): old tasks/current.md archived -> {dest}")
+        log(f"new conversation (history empty / after /clear): old {task_rel(payload)} archived -> {dest}")
     return dest
 
 
@@ -538,9 +630,13 @@ def classify(comp, payload):
     if payload.get("tools") and looks_stalled(content, last_role):
         return "stalled"
     if payload.get("tools") and last_role == "tool" and not content.rstrip().endswith(("?", "؟", "？")):
-        items = open_task_items()
+        items = open_task_items(payload=payload, fresh_secs=TASK_FRESH_MID_JOB_SECS)   # last message is a tool result
         if items:
             comp["_open_items"] = items[:4]
+            thin = thin_evidence_items(payload=payload)
+            if thin:
+                comp["_thin"] = thin[:3]
+            comp["_task_rel"] = task_rel(payload)
             return "premature_end"
     return None
 
@@ -745,7 +841,7 @@ NUDGES = {
 
 
 # --------------------------------------------------------------------------- reminder
-def reminder_text(strong):
+def reminder_text(strong, payload=None):
     base = (
         "[hermes-reminder] Finish EVERY part of the user's request: each thing they asked = one "
         "requirement. Do the work with tools instead of describing it. Verify with real output "
@@ -753,17 +849,24 @@ def reminder_text(strong):
         "Give a correct, complete answer in the user's language; if facts may have changed, look them up "
         "instead of guessing. If you changed or created anything, also explain why, what changed, how you "
         "checked it and how to use it. A file or a bare 'done' alone is never an answer."
+        f" (Task file of this chat, for jobs of 3+ steps: {WORKSPACE}/{task_rel(payload)}.)"
     )
     if not strong:
         return base
     return (
         base
-        + f" Keep the checklist in {WORKSPACE}/tasks/current.md: create it BEFORE the first step and tick each "
+        + f" Keep the checklist in {WORKSPACE}/{task_rel(payload)}: create it BEFORE the first step and tick each "
         "requirement ([x] + one line of evidence) IMMEDIATELY after you verified it, before the next tool call - "
         "never leave finished work unticked. Never redo a requirement that is already [x]; set Status: DONE as "
         "soon as all are ticked. Do not skip steps, do not shorten code, no placeholders. Tool arguments must be valid "
         "JSON. Work one step at a time: act, read the result, then the next step."
     )
+
+
+def compact_reminder(payload=None):
+    """One line for the many tool-result turns of a job (the full text goes with the user's message)."""
+    return ("[hermes-reminder] Finish every requirement with tools, verify with real output, keep "
+            f"{WORKSPACE}/{task_rel(payload)} ticked, answer in the user's language.")
 
 
 def inject_reminder(payload, strong):
@@ -773,7 +876,7 @@ def inject_reminder(payload, strong):
     last = msgs[-1]
     if last.get("role") not in ("user", "tool"):
         return payload
-    text = "\n\n" + reminder_text(strong)
+    text = "\n\n" + (compact_reminder(payload) if last.get("role") == "tool" and not strong else reminder_text(strong, payload))
     content = last.get("content")
     if isinstance(content, str):
         if "[hermes-reminder]" in content:
@@ -850,8 +953,10 @@ def inject_ram_notice(payload):
 def append_nudge(payload, reason, comp=None):
     text = NUDGES.get(reason)
     if reason == "premature_end":
-        text = ("[hermes-guard] You replied with plain text, but tasks/current.md still has open requirements: "
+        text = ("[hermes-guard] You replied with plain text, but " + (comp or {}).get("_task_rel", "tasks/current.md") + " still has open requirements: "
                 + " | ".join((comp or {}).get("_open_items", [])[:4])
+                + (" Also ticked WITHOUT evidence: " + " | ".join((comp or {}).get("_thin", [])[:3])
+                   + " - add one line (command output / exit code / file listing) to each." if (comp or {}).get("_thin") else "")
                 + ". If the work for them is ALREADY done (check the Log and the tool results above), do NOT redo it: tick them "
                 "now with evidence and set Status: DONE; if you are blocked, set Status: BLOCKED with the exact reason and "
                 "tell the user. Otherwise do NOT stop - call the next tool now.")
@@ -1037,9 +1142,9 @@ class TypingKeeper:
             threading.Event().wait(self.interval)
 
 
-def _telegram_typing_sender():
+def _telegram_typing_sender(only_ids=None):
     token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
-    ids = [x.strip() for x in (os.environ.get("TELEGRAM_ALLOW_FROM") or "").split(",") if x.strip().lstrip("-").isdigit()]
+    ids = only_ids or [x.strip() for x in (os.environ.get("TELEGRAM_ALLOW_FROM") or "").split(",") if x.strip().lstrip("-").isdigit()]
     if not token or not ids:
         log("typing keeper OFF: needs TELEGRAM_BOT_TOKEN and numeric ids in TELEGRAM_ALLOW_FROM")
         return None
@@ -1402,6 +1507,52 @@ if TYPING is not None and os.environ.get("STATUS_MESSAGE", "1").strip() != "0":
                            stall_after=lambda: TYPING is not None and not TYPING.is_on())
 
 
+# --------------------------------------------------------------------------- one tracker pair PER Telegram chat
+# TYPING / STATUS above are the default pair: they talk to every id in TELEGRAM_ALLOW_FROM. With several chats (DM + groups)
+# that mixed the jobs into one status message and never showed it in the group. A request whose system prompt says
+# "Channel: telegram / Chat ID: <n>" now gets its own TypingKeeper + StatusMessage that talk to THAT chat only.
+# Other channels (WhatsApp...) and prompts without session info keep using the default pair.
+_chat_trackers = {}
+_chat_trackers_lock = threading.Lock()
+PER_CHAT_TRACKERS = os.environ.get("HERMES_PER_CHAT_STATUS", "1").strip() != "0"
+_TG_CHAT_RE = re.compile(r"^\s*(-?\d+)")
+
+
+def telegram_chat_id(payload):
+    """Numeric Telegram chat id of this request, or '' (other channel / no session info). 'id/topic' keeps only the id."""
+    msgs = payload.get("messages") if isinstance(payload, dict) else None
+    for m in (msgs if isinstance(msgs, list) else []):
+        if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+            hits = _SESSION_RE.findall(_message_text(m))
+            if hits:
+                hit = _Hit(*hits[-1])
+                num = _TG_CHAT_RE.match(hit.group(2))
+                return num.group(1) if hit.group(1).lower() == "telegram" and num else ""
+    return ""
+
+
+def trackers_for(payload):
+    """(typing_keeper, status_message) for this request: the chat's own pair, else the default TYPING / STATUS."""
+    if TYPING is None or not PER_CHAT_TRACKERS:
+        return TYPING, STATUS
+    cid = telegram_chat_id(payload)
+    if not cid:
+        return TYPING, STATUS
+    with _chat_trackers_lock:
+        pair = _chat_trackers.get(cid)
+        if pair is None:
+            sender = _telegram_typing_sender([cid])
+            if sender is None:
+                return TYPING, STATUS
+            kb = TypingKeeper(sender, interval=TYPING.interval, max_idle=TYPING.max_idle, linger=TYPING.linger)
+            st = None
+            if STATUS is not None:
+                st = StatusMessage(STATUS.call, [cid], min_interval=STATUS.min_interval, linger=STATUS.linger,
+                                   delete_on_finish=STATUS.delete_on_finish, stall_after=lambda k=kb: not k.is_on())
+            pair = _chat_trackers[cid] = (kb, st)
+        return pair
+
+
 # --------------------------------------------------------------------------- handler
 class GuardProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -1490,10 +1641,11 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
                 body = json.dumps(payload).encode("utf-8")
             self._passthrough(target_url, body, client_wants_stream)
         except Exception as exc:  # noqa: BLE001
-            if TYPING is not None:
-                TYPING.finish()               # request failed: do not leave "typing..." on
-                if STATUS is not None:
-                    STATUS.finish()
+            typing, status = trackers_for(payload)
+            if typing is not None:
+                typing.finish()               # request failed: do not leave "typing..." on
+                if status is not None:
+                    status.finish()
             log(f"request failed: {exc!r}\n{traceback.format_exc()}")
             # Broken pipe / reset = PicoClaw itself closed the connection (e.g. it gave up on a slow background
             # summary). That is not a failed job: only log it. Also never alarm the owner for non-agent calls
@@ -1668,14 +1820,16 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
         payload["stream"] = True
         agent_turn = bool(payload.get("tools"))
         guard_on = GUARD and agent_turn
+        TYPING, STATUS = trackers_for(payload)           # this chat's own pair (shadows the module defaults below)
         if guard_on:
             if AGENT_TEMPERATURE is not None and "temperature" in payload:
                 payload["temperature"] = AGENT_TEMPERATURE     # tool JSON + code want low randomness
             if rewrite_send_file_result(payload):
                 log("send_file result rewritten: model must explain, not just confirm")
         with _state_lock:
-            prev_lite = bool(LITE_RE.search(_state["last_model"] or ""))
-            prev_bad = _state["last_was_bad"]
+            st = _chat_state.get(session_slug(payload)) or _state
+            prev_lite = bool(LITE_RE.search(st["last_model"] or ""))
+            prev_bad = st["last_was_bad"]
         if guard_on and REMINDER:
             inject_reminder(payload, strong=prev_lite or prev_bad)
         if guard_on:
@@ -1766,8 +1920,10 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
                 n_calls, finish = 0, None
             if agent_turn:       # a background call (history summary) must not reset the agent's reminder state
                 with _state_lock:
-                    _state["last_model"] = model
-                    _state["last_was_bad"] = reason is not None
+                    slug = session_slug(payload)
+                    for st in ((_chat_state.setdefault(slug, {}),) if slug else ()) + (_state,):
+                        st["last_model"] = model
+                        st["last_was_bad"] = reason is not None
             log(
                 f"model={model or '?'} finish={finish} tool_calls={n_calls} "
                 f"reason={reason or 'ok'} retry={semantic_retries} ms={int((time.time() - started) * 1000)} "
@@ -1795,6 +1951,8 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
                     ch0["finish_reason"] = "stop"
                 comp.pop("_violation", None)
                 comp.pop("_open_items", None)
+                comp.pop("_task_rel", None)
+                comp.pop("_thin", None)
                 _deliver(comp)
                 return
             semantic_retries += 1

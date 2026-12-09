@@ -477,3 +477,25 @@ do not ask again. If the QR expired (~2.5 min) just send `/waqr` again.
   `TAILSCALE_KEEP_ON_FAIL=1` keeps it running.
 - `RAM_GUARD_PERCENT` stays 91: on a 512 MB plan the guard never goes above `100 - RAM_GUARD_MIN_FREE_MB/limit` (= 93.75 %) anyway.
   Real headroom comes from a lower baseline, not from a higher kill threshold.
+
+## Per-chat task file (new Telegram group / WhatsApp / other gateway)
+Before: every chat shared ONE `workspace/tasks/current.md`, so a new group could "continue" another chat's job and a fresh
+conversation in chat B archived the plan chat A was still running. Now PicoClaw's "Current Session" block (Channel + Chat ID,
+already in the system prompt) selects the file: `tasks/current-<channel>-<chatid>.md` (chars other than letters, digits `. _ -` become `_`).
+The proxy's premature-end guard, reminder, `/clear` archive (`tasks/done/<time>-<channel>-<chatid>-cleared.md`) all use the chat's own file.
+If the prompt has no Current Session block, the old `tasks/current.md` is used. USER.md (rewritten on every boot) tells the model the naming rule.
+
+## Multi-chat hardening (per-chat status, long tools, evidence)
+* **Status + typing per Telegram chat.** A request whose prompt says `Channel: telegram / Chat ID: <n>` gets its own typing keeper and
+  "Agent is working" message that go to THAT chat only (a group now shows its own status; two jobs no longer mix). Forum-topic ids
+  (`-100123/45`) use the chat part. WhatsApp / no session info keep the old default (all ids in `TELEGRAM_ALLOW_FROM`).
+  `HERMES_PER_CHAT_STATUS=0` switches it off. The "last model was lite / last reply was bad" memory is per chat too.
+* **Long tools.** When the request carries a tool result, the task file counts as fresh for `LLM_TASK_FRESH_MID_JOB_SECS` (default 6 h)
+  instead of 45 min, so a tool that runs for an hour no longer disables the premature-end guard. A plain new message still ignores a file older than 45 min.
+* **Evidence.** The premature-end nudge also lists ticked requirements (`[x]`) with no evidence (fewer than 4 words) and asks for a line each.
+* **Cheaper tool turns.** Messages that carry a tool result get a one-line reminder (full text only with the user's message or after a bad/lite reply).
+* **Side jobs never wipe a plan.** A history-less request is not always `/clear`: sub-agents (`You are a subagent...`), heartbeat checks
+  (`# Heartbeat Check`) and cron jobs start the same way. The `/clear` archive now skips sub-agents and heartbeats, and skips any
+  history-less request that comes within `LLM_TASK_RESET_IDLE_SECS` (90 s) of another request of the same chat (cron firing during a job).
+  The reminder now names the exact task file of the chat, so a model that misspells the file name is still guarded. If a prompt carries
+  several `Channel/Chat ID` blocks the LAST one (the dynamic part) is used.
