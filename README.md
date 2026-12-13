@@ -509,3 +509,31 @@ If the prompt has no Current Session block, the old `tasks/current.md` is used. 
 * **Progress messages in every chat.** USER.md protocol (rule 4): for jobs with a task file the agent sends one short `message` after each tick
   ("R3/8 done: ... Now: R4 ...") and before a long command ("Now: ... ~X min"). Works on every channel (WhatsApp has no proxy status message),
   costs ~60 tokens of USER.md per request. Remove the "Progress" lines in `setup_picoclaw.py` to switch it off.
+
+## WhatsApp persona (auto-reply to strangers, PicoClaw fork) - security + setup
+
+The fork's *persona* answers people who are NOT in `WHATSAPP_ALLOW_FROM` (a restricted agent, no tools, cheap model). Details in the
+fork's `docs/guides/persona.md` and `persona-deploy.md`.
+
+* **Where the code comes from.** The Dockerfile builds PicoClaw from `PICOCLAW_REPO@PICOCLAW_REF` (default `AnataVortex7/picoclaw`
+  branch `hermes`), NOT from this repo. A persona/WhatsApp change must be pushed to that fork+branch, then the image rebuilt (no cache).
+  If the fork build fails the Dockerfile silently ships the plain release binary (the boot message says "Fork build NOT used").
+  Build with `--build-arg PICOCLAW_REQUIRE_FORK=on` (Koyeb: build args) to make that a FAILED deploy instead; the running instance stays.
+  The build also stamps `hermes-<commit>` as the version: `/persona diag` in the chat shows it.
+* **A stranger can never run Hermes commands.** Persona requests carry the marker `[hermes-persona-agent]` in the system prompt (and
+  the fork frames every stranger message as `[Message from the sender] ...`). `llm_proxy.py` does not intercept `/waallow`, `/log`,
+  `/waqr` in such requests and shows no typing/status for them. Without this a stranger writing `/waallow add <number>` could have
+  edited the allow list and got the full agent (shell). Commands still work for you exactly as before.
+* **Cheap model for the persona.** `PERSONA_LLM_MODEL=openai/<cheap-model-id>` adds a second `model_list` entry named `persona-lite`
+  (`PERSONA_LLM_MODEL_NAME` to rename, `PERSONA_LLM_TIMEOUT` seconds, default 240). Same upstream API and key (it goes through the local
+  proxy). `start.sh` then exports `PICOCLAW_PERSONA_MODEL=persona-lite`; `/persona set model <name>` in chat overrides it.
+  Without `PERSONA_LLM_MODEL` the persona would use the main model, or not start if you name a model that is not in `model_list`.
+
+## Restart / CPU fixes (review)
+
+* **RAM guard no longer eats the CPU quota.** While RAM was >= `RAM_GUARD_WATCH` (75%) it scanned `/proc` on EVERY 20 ms tick (~0.3 ms per
+  process, a browser alone is 15+ processes): 25-45% of a whole core, i.e. the entire quota of a 0.15 vCPU plan. keep_alive (health check)
+  and PicoClaw were throttled exactly when RAM was high, which looks like a sudden restart. Now the periodic scan runs every
+  `RAM_GUARD_SCAN_HOT` (0.5 s) while hot and every `RAM_GUARD_SCAN_CALM` (10 s) otherwise; a kill still takes its own fresh scan.
+* **Idle connections are closed.** keep_alive's HTTP handler had no socket timeout: every client that connected and stayed silent held a
+  thread for ever (bots scanning the public URL). `KEEP_ALIVE_IDLE_TIMEOUT` (default 60 s). Timeouts no longer print a traceback.

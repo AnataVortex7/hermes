@@ -3,6 +3,11 @@ export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 export TZ="Asia/Kolkata"
 # Low-RAM defaults (512 MB plans): fewer glibc malloc arenas for Python threads, no .pyc files written.
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}" PYTHONDONTWRITEBYTECODE=1
+# WhatsApp persona (auto-reply to strangers): when a cheap model is configured (PERSONA_LLM_MODEL, see setup_picoclaw.py) the
+# persona uses it by default. Settings made later with /persona set model ... always win over this env default.
+if [ -n "${PERSONA_LLM_MODEL:-}" ]; then
+  export PICOCLAW_PERSONA_MODEL="${PICOCLAW_PERSONA_MODEL:-${PERSONA_LLM_MODEL_NAME:-persona-lite}}"
+fi
 
 # Mirror everything this script prints (= what the Render/Koyeb log page shows) into /tmp/server.log, so the
 # Telegram /log command can send the complete server log. Output still goes to the platform log unchanged.

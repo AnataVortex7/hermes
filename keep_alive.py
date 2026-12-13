@@ -548,8 +548,12 @@ p{text-align:center;color:#94a3b8}</style></head><body><div class=c>{{BODY}}</di
 
 
 class PingHandler(http.server.BaseHTTPRequestHandler):
+    # StreamRequestHandler.timeout: a client that connects and then says nothing (bots scanning the public URL, half-open
+    # sockets) used to keep one thread for ever (ThreadingHTTPServer, no limit). 60 s is far above any real request here.
+    timeout = int(os.environ.get("KEEP_ALIVE_IDLE_TIMEOUT", "60") or "60")
+
     def log_message(self, format, *args):
-        request_line = args[0] if args else ''
+        request_line = str(args[0]) if args else ''       # BaseHTTPRequestHandler passes an exception here on timeouts
         for route in SILENT_ROUTES:
             if f'GET {route} ' in request_line or f'HEAD {route} ' in request_line:
                 return

@@ -57,6 +57,16 @@ LOOKAHEAD = _f("RAM_GUARD_LOOKAHEAD", 0.4)             # seconds: kill early if 
 MIN_FREE_MB = _f("RAM_GUARD_MIN_FREE_MB", 32)          # never let free RAM drop below this (matters on small plans)
 SANE_MB = _f("RAM_GUARD_SANE_MB", 8192)                # /proc/meminfo bigger than this = it shows the HOST, not your plan
 TICK_CALM, TICK_HOT, TICK_NEAR = _f("RAM_GUARD_TICK", 0.1), 0.02, 0.01   # polling interval (s), faster as RAM fills
+# Process scans read ~3 /proc files per process (a browser alone is 15+ processes): ~0.3 ms each. Doing that every 20 ms
+# tick used 25-45% of a whole core - on a 0.15 vCPU plan that is the entire CPU quota, so keep_alive (health check) and
+# PicoClaw were throttled exactly when RAM was high. The kill decision takes its own fresh scan (handle_spike), the
+# history is only used for the growth over WINDOW seconds, so a few scans per second are plenty.
+SCAN_HOT, SCAN_CALM = _f("RAM_GUARD_SCAN_HOT", 0.5), _f("RAM_GUARD_SCAN_CALM", 10.0)
+
+
+def scan_due(hot, now, last_scan):
+    """True when the periodic process scan (growth history) should run: every SCAN_HOT s while RAM >= WATCH, else SCAN_CALM."""
+    return now - last_scan >= (SCAN_HOT if hot else SCAN_CALM)
 STATE_DIR = os.environ.get("RAM_GUARD_DIR", "/tmp/ram_guard")
 EVENTS = os.path.join(STATE_DIR, "events.jsonl")
 
@@ -449,7 +459,7 @@ def main():
             log(f"Linux OOM kill detected (guard was too late) -> threshold lowered to {thr:.1f}%")
             notify(f"⚠️ Linux ने एक process kill केला (guard वेळेत पोहोचला नाही). Guard आता {thr:.0f}% ला कट करेल.")
         hot = pct >= WATCH
-        if hot or now - last_scan >= 10:                    # calm: scan only every 10 s (baseline); hot: every tick
+        if scan_due(hot, now, last_scan):                   # calm: every 10 s (baseline); hot: every 0.5 s (NOT every tick)
             jobs = find_jobs(scan())
             history.append((now, {j["pid"]: j["rss"] for j in jobs}))
             last_scan = now

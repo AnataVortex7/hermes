@@ -447,6 +447,22 @@ def session_info(payload):
     return None
 
 
+# The WhatsApp "persona" agent (PicoClaw fork) answers STRANGERS. Its system prompt starts with this marker (written by
+# the Go code, a stranger cannot forge it). Text of such requests is never an owner command: without this check a
+# stranger who writes "/waallow add <his number>" to the persona would edit the WhatsApp allow list through the
+# command interception below and get the full agent (shell access).
+PERSONA_MARKER = "[hermes-persona-agent]"
+
+
+def is_persona_request(payload):
+    """True for a chat request made by the restricted persona agent (system/developer message carries the marker)."""
+    msgs = payload.get("messages") if isinstance(payload, dict) else None
+    for m in (msgs if isinstance(msgs, list) else []):
+        if isinstance(m, dict) and m.get("role") in ("system", "developer") and PERSONA_MARKER in _message_text(m):
+            return True
+    return False
+
+
 def background_job_key(session_key):
     """'cron-<jobid>' for a cron run (its session key is agent:cron-<jobid>-<uuid>), 'heartbeat' for heartbeat checks, else ''.
     The uuid is dropped so every run of one cron job uses the same task file."""
@@ -1546,6 +1562,8 @@ def telegram_chat_id(payload):
 
 def trackers_for(payload):
     """(typing_keeper, status_message) for this request: the chat's own pair, else the default TYPING / STATUS."""
+    if is_persona_request(payload):
+        return None, None           # a stranger's chat: never show "typing/working" in the owner's Telegram
     if TYPING is None or not PER_CHAT_TRACKERS:
         return TYPING, STATUS
     info = session_info(payload)
@@ -1613,6 +1631,7 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
         payload = None
         client_wants_stream = False
         is_chat = self.path.rstrip("/").endswith("/chat/completions")
+        persona_req = False
         if body and "json" in (self.headers.get("Content-Type") or "").lower():
             try:
                 parsed = json.loads(body.decode("utf-8"))
@@ -1622,20 +1641,22 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 payload = None
 
+        persona_req = bool(payload is not None and is_chat and is_persona_request(payload))
         target_url = build_upstream_url(self.path)
         try:
+            # Requests of the persona agent (strangers' text) never run owner commands.
             # "/log" typed in Telegram: answered here (logs zip -> Telegram), the real LLM is never called.
-            if payload is not None and is_chat and log_command is not None and log_command.is_log_command(payload):
+            if payload is not None and is_chat and not persona_req and log_command is not None and log_command.is_log_command(payload):
                 log("/log command: bundling logs and sending them to Telegram")
                 self._reply_log_command(payload, client_wants_stream)
                 return
             # "/waqr" typed in Telegram: WhatsApp link QR is sent to Telegram as a photo, the real LLM is never called.
-            if payload is not None and is_chat and wa_qr is not None and wa_qr.is_waqr_command(payload):
+            if payload is not None and is_chat and not persona_req and wa_qr is not None and wa_qr.is_waqr_command(payload):
                 log("/waqr command: sending the WhatsApp QR to Telegram")
                 self._reply_waqr_command(payload, client_wants_stream)
                 return
             # "/waallow ..." typed in Telegram: edits the WhatsApp allow list live, the real LLM is never called.
-            if payload is not None and is_chat and wa_allow is not None and wa_allow.is_command(payload):
+            if payload is not None and is_chat and not persona_req and wa_allow is not None and wa_allow.is_command(payload):
                 log("/waallow command")
                 self._reply_waallow_command(payload, client_wants_stream)
                 return

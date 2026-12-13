@@ -26,6 +26,9 @@ RUN set -e; mkdir -p /src /out; \
     if [ -n "$SHA" ]; then curl -fsS -m 20 -H "Accept: application/vnd.github+json" \
          "https://api.github.com/repos/${PICOCLAW_REPO}/commits/${SHA}" -o /out/commit.json || rm -f /out/commit.json; fi; \
     echo ">> PicoClaw source: ${PICOCLAW_REPO}@${PICOCLAW_REF} commit ${SHA:-unknown}"
+# PICOCLAW_REQUIRE_FORK=on: if the fork build fails, FAIL the deploy (the running instance stays on the old, working
+# version) instead of silently shipping the plain release binary without WhatsApp native / persona / media.
+ARG PICOCLAW_REQUIRE_FORK=off
 RUN mkdir -p /out; \
     if [ "$PICOCLAW_BUILD" = "on" ]; then \
       ( set -e; \
@@ -33,13 +36,16 @@ RUN mkdir -p /out; \
         [ "$PICOCLAW_WHATSAPP" = "on" ] && TAGS="$TAGS,whatsapp_native" && SUFFIX="$SUFFIX+whatsapp"; \
         cd /src; \
         echo ">> building picoclaw (fork source) with tags: $TAGS"; \
-        go build -p 1 -tags "$TAGS" -ldflags "-s -w" -o /out/picoclaw ./cmd/picoclaw; \
+        BSHA=$(sed -n 's/.*"sha": *"\([0-9a-f]\{8\}\).*/\1/p' /out/commit.json 2>/dev/null | head -1); \
+        go build -p 1 -tags "$TAGS" -ldflags "-s -w -X github.com/sipeed/picoclaw/pkg/config.Version=hermes-${BSHA:-src}" -o /out/picoclaw ./cmd/picoclaw; \
         /out/picoclaw --help >/dev/null 2>&1 || true; \
         if [ "$PICOCLAW_WHATSAPP" = "on" ]; then \
           go version -m /out/picoclaw | grep -q 'go.mau.fi/whatsmeow' || { echo "whatsmeow is NOT in the binary"; exit 1; }; \
         fi; \
         echo "$SUFFIX" > /out/suffix \
-      ) || { echo "### PICOCLAW SOURCE BUILD FAILED - using the plain release binary (no WhatsApp native)"; rm -f /out/picoclaw /out/suffix; }; \
+      ) || { echo "### PICOCLAW SOURCE BUILD FAILED - using the plain release binary (no WhatsApp native)"; \
+            if [ "$PICOCLAW_REQUIRE_FORK" = "on" ]; then echo "### PICOCLAW_REQUIRE_FORK=on -> failing the build instead of shipping the old binary"; exit 1; fi; \
+            rm -f /out/picoclaw /out/suffix; }; \
     else echo "PICOCLAW_BUILD=$PICOCLAW_BUILD - skipping the source build"; fi
 
 FROM python:3.10-slim

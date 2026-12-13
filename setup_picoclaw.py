@@ -123,6 +123,31 @@ def whatsapp_channel():
     }, None
 
 
+def persona_model_entry(environ, api_key, proxy_port, picoclaw_timeout, main_name):
+    """model_list entry for the WhatsApp persona (PicoClaw fork), or None. Same upstream and key as the main model (it goes
+    through the local proxy as well), only the model id differs: PERSONA_LLM_MODEL=openai/gemini-2.5-flash-lite.
+    Its name (PERSONA_LLM_MODEL_NAME, default persona-lite) is what `/persona set model <name>` and PICOCLAW_PERSONA_MODEL use."""
+    model = (environ.get("PERSONA_LLM_MODEL") or "").strip()
+    if not model:
+        return None
+    name = (environ.get("PERSONA_LLM_MODEL_NAME") or "").strip() or "persona-lite"
+    if name == main_name:
+        name = "persona-lite"
+    try:
+        timeout = int((environ.get("PERSONA_LLM_TIMEOUT") or "").strip() or 240)
+    except ValueError:
+        timeout = 240
+    if timeout <= 0:
+        timeout = 240
+    return {
+        "model_name": name,
+        "model": model,
+        "api_key": api_key,
+        "api_base": f"http://127.0.0.1:{proxy_port}/v1",
+        "request_timeout": min(picoclaw_timeout, timeout),
+    }
+
+
 def require_env(name: str) -> str:
     val = os.environ.get(name, "").strip()
     if not val:
@@ -330,6 +355,13 @@ def main() -> None:
     elif wa_warning:
         print(f"WARNING: {wa_warning}", file=sys.stderr)
 
+    # Optional second, cheap model for the WhatsApp persona (auto-replies to strangers, no tools).
+    model_list = [model_entry]
+    persona_entry = persona_model_entry(os.environ, api_key, proxy_port, picoclaw_timeout, model_name)
+    if persona_entry:
+        model_list.append(persona_entry)
+        print(f"Persona model added to model_list: {persona_entry['model_name']} -> {persona_entry['model']}")
+
     cfg = {
         "agents": {
             "defaults": {
@@ -348,7 +380,7 @@ def main() -> None:
                 "summarize_token_percent": summarize_token_percent,
             }
         },
-        "model_list": [model_entry],
+        "model_list": model_list,
         "channels": channels,
         "tools": {
             # path allow-lists (only relevant if restrict_to_workspace is ever turned on)
