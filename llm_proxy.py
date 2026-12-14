@@ -417,6 +417,192 @@ def send_file_unexplained(payload, tool_calls):
     return False
 
 
+# --------------------------------------------------------------------------- progress message BEFORE a step is ticked
+# Owner rule (MEMORY.md: "Step-by-Step Progress Reporting" + "Delivery-First Completion"). A model that only REMEMBERS the
+# rule sometimes skips it, so it is enforced here, in code, on every agent response:
+#   * a requirement may be ticked ([ ] -> [x]) in tasks/current*.md only after a `message` to the user that was sent AFTER
+#     the previous tick of this turn (or earlier in the same response, before the tick call);
+#   * `Status: DONE` only when no [ ] is left AND a full report (>= MIN_EXPLANATION_CHARS) was sent with `message` first.
+# A violating response is re-asked (BAD_REPLY_RETRIES). If the model still does not comply, the proxy inserts the `message`
+# call itself (built from the ticked lines / the task file), so the rule can never be skipped.
+# Cron / heartbeat runs are exempt (one message per step would spam the owner). LLM_PROGRESS_GUARD=0 switches it off.
+PROGRESS_GUARD = (os.environ.get("LLM_PROGRESS_GUARD", "1").strip() != "0")
+PROGRESS_MIN_CHARS = _env_int("LLM_PROGRESS_MIN_CHARS", 40)
+PROGRESS_REASONS = ("tick_without_progress", "done_without_report", "done_with_open_items")
+_TASK_FILE_RE = re.compile(r"tasks/current[^\s\"'`;|&]*\.md")
+_TICK_RE = re.compile(r"\[[xX]\]")
+_OPEN_RE = re.compile(r"\[ \]")
+_FINISHED_RE = re.compile(r"status\s*:?\s*\**\s*(done|complete[d]?)\b", re.I)
+_FILE_TOOLS = ("write_file", "edit_file", "append_file")
+_WRITES_RE = re.compile(r"sed\s+-[a-z]*i|>>?|\btee\b|\.write\(|write_text|open\(", re.I)
+_MSG_FAILED_RE = re.compile(r"\s*(error|failed|failure)", re.I)
+
+
+def _task_disk_text(path):
+    p = os.path.expanduser(str(path))
+    if not os.path.isabs(p):
+        p = os.path.join(os.path.expanduser(WORKSPACE), p)
+    try:
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def _line_set(text):
+    return {ln.strip() for ln in (text or "").splitlines() if ln.strip()}
+
+
+def _item_text(line):
+    return re.sub(r"^\s*[-*]\s*\[[ xX]\]\s*", "", line).strip()
+
+
+def task_file_change(tc, use_disk=True, open_state=None):
+    """For a tool call that edits a tasks/current*.md file: {'path', 'ticked': [lines], 'n_ticks', 'finished', 'open_after'}
+    (finished = sets Status: DONE; open_after = unchecked lines left, None if unknown). Other calls / no tick and no DONE -> None.
+    use_disk=False (history calls, already applied): compare nothing against the file on disk."""
+    fn = tc.get("function") or {}
+    name, args = fn.get("name") or "", _tool_args(tc)
+    open_state = open_state if open_state is not None else {}
+    if name in _FILE_TOOLS:
+        path = str(args.get("path") or "")
+        if not _TASK_FILE_RE.search(path):
+            return None
+        disk = _task_disk_text(path) if use_disk else ""
+        if name == "write_file":
+            new, old = str(args.get("content") or ""), disk
+        elif name == "edit_file":
+            new, old = str(args.get("new_text") or ""), str(args.get("old_text") or "")
+        else:
+            new, old = str(args.get("content") or ""), ""
+        n_ticks = len(_TICK_RE.findall(new)) - len(_TICK_RE.findall(old))
+        ticked = [ln.strip() for ln in new.splitlines() if _TICK_RE.search(ln) and ln.strip() not in _line_set(old)]
+        head_new, head_old = "\n".join(new.splitlines()[:12]), "\n".join(old.splitlines()[:12])
+        if name == "edit_file":
+            finished = bool(_FINISHED_RE.search(new)) and not _FINISHED_RE.search(old)
+        else:
+            finished = bool(_FINISHED_RE.search(head_new)) and not _FINISHED_RE.search(head_old)
+        if name == "write_file":
+            open_after = len(_OPEN_RE.findall(new))
+        else:
+            cur = open_state.get(path)
+            if cur is None:
+                cur = len(_OPEN_RE.findall(disk)) if use_disk else None
+            open_after = None if cur is None else max(0, cur - len(_OPEN_RE.findall(old)) + len(_OPEN_RE.findall(new)))
+        open_state[path] = open_after
+    elif name == "exec":
+        cmd = str(args.get("command") or "")
+        path = _TASK_FILE_RE.search(cmd)
+        if not path or not _WRITES_RE.search(cmd):
+            return None
+        path = path.group(0)
+        n_ticks = len(_TICK_RE.findall(cmd))
+        ticked = []
+        finished = bool(_FINISHED_RE.search(cmd))
+        open_after = None
+        open_state.pop(path, None)
+    else:
+        return None
+    if finished:
+        return {"path": path, "ticked": ticked, "n_ticks": max(n_ticks, 0), "finished": True, "open_after": open_after}
+    if n_ticks > 0:
+        return {"path": path, "ticked": ticked, "n_ticks": n_ticks, "finished": False, "open_after": open_after}
+    return None
+
+
+def progress_violation(payload, tool_calls):
+    """-> (reason, index_of_offending_call, change) if this response ticks a step / sets DONE without the required `message`
+    to the user first, else None."""
+    if not PROGRESS_GUARD or not tool_calls:
+        return None
+    names = {((t.get("function") or {}).get("name") or "") for t in (payload.get("tools") or []) if isinstance(t, dict)}
+    if "message" not in names:
+        return None
+    info = session_info(payload)
+    if info and background_job_key(info[2]):
+        return None
+    msgs = payload.get("messages") or []
+    results = {m.get("tool_call_id"): str(m.get("content") or "") for m in msgs
+               if isinstance(m, dict) and m.get("role") == "tool"}
+    sent = 0                                         # longest successful `message` since the previous tick of this turn
+    for m in reversed(msgs):
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "user" and not str(m.get("content") or "").lstrip().startswith("[hermes-guard]"):
+            break
+        stop = False
+        for c in reversed(m.get("tool_calls") or []):
+            if ((c.get("function") or {}).get("name")) == "message":
+                if not _MSG_FAILED_RE.match(results.get(c.get("id"), "")):
+                    sent = max(sent, _longest_text(_tool_args(c)))
+            elif task_file_change(c, use_disk=False):
+                stop = True
+                break
+        if stop:
+            break
+    open_state = {}
+    for i, c in enumerate(tool_calls):
+        if ((c.get("function") or {}).get("name")) == "message":
+            sent = max(sent, _longest_text(_tool_args(c)))
+            continue
+        ch = task_file_change(c, open_state=open_state)
+        if not ch:
+            continue
+        if ch["finished"]:
+            if ch["open_after"]:
+                return "done_with_open_items", i, ch
+            if sent < _MIN_EXPLANATION_CHARS:
+                return "done_without_report", i, ch
+        elif sent < PROGRESS_MIN_CHARS:
+            return "tick_without_progress", i, ch
+        sent = 0                                     # the next tick in this response needs its own message
+    return None
+
+
+def _next_open_items(path, skip_texts, limit=2):
+    out = []
+    for ln in _task_disk_text(path).splitlines():
+        if _OPEN_RE.search(ln) and re.match(r"\s*[-*]\s*\[ \]", ln) and _item_text(ln) not in skip_texts:
+            out.append(_item_text(ln)[:200])
+    return out[:limit]
+
+
+def progress_message_text(reason, ch):
+    """Formal progress / final text the proxy sends itself when the model did not (format = MEMORY.md section 3)."""
+    done_items = [_item_text(x)[:300] for x in ch.get("ticked") or []][:4]
+    if reason == "tick_without_progress":
+        nxt = _next_open_items(ch["path"], set(done_items))
+        return ("*Progress Update*\n"
+                "• Completed: " + ("; ".join(done_items) if done_items else "a step of the current task") + "\n"
+                "• Next Step: " + ("; ".join(nxt) if nxt else "preparing the final report"))
+    if reason == "done_without_report":
+        lines = []
+        for ln in _task_disk_text(ch["path"]).splitlines():
+            if re.match(r"\s*[-*]\s*\[[xX]\]", ln):
+                lines.append("• " + _item_text(ln)[:300])
+        title = next((ln.lstrip("# ").strip() for ln in _task_disk_text(ch["path"]).splitlines() if ln.startswith("#")), "")
+        body = "\n".join(lines) if lines else "• All requirements are complete."
+        return ("✅ *Task Complete*" + (f" — {title[:150]}" if title else "") + "\n" + body)[:3500]
+    open_items = _next_open_items(ch["path"], set(), limit=4)
+    return ("*Progress Update*\n• The task is not finished yet; still open: "
+            + ("; ".join(open_items) if open_items else "some requirements") + "\n• Next Step: continuing the work")
+
+
+def apply_progress_fallback(comp, payload, reason, idx, ch):
+    """Retries used up: insert the `message` call ourselves just before the offending call (or replace it when it would
+    set DONE while requirements are still open). The turn goes on - nothing is dropped except the premature DONE."""
+    msg = comp["choices"][0]["message"]
+    calls = list(msg.get("tool_calls") or [])
+    call = {"id": f"call_hermes_progress_{int(time.time() * 1000)}", "type": "function",
+            "function": {"name": "message", "arguments": json.dumps({"content": progress_message_text(reason, ch)}, ensure_ascii=False)}}
+    if reason == "done_with_open_items":
+        calls[idx] = call
+    else:
+        calls.insert(idx, call)
+    msg["tool_calls"] = calls
+    comp["choices"][0]["finish_reason"] = "tool_calls"
+
+
 # Claude/Gemini sometimes ends a long job with a text-only reply although the plan in tasks/current.md still has
 # open requirements. PicoClaw treats a text-only reply as "turn finished" -> the job just stops. If we are in the
 # middle of work (last message is a tool result) and the live task file has unchecked items, ask once more.
@@ -645,6 +831,10 @@ def classify(comp, payload):
             return "protected"
         if send_file_unexplained(payload, msg.get("tool_calls")):
             return "send_file_unexplained"
+        pv = progress_violation(payload, msg.get("tool_calls"))
+        if pv:
+            comp["_progress"] = pv
+            return pv[0]
         return None
     content = msg.get("content") or ""
     if not content.strip():
@@ -860,6 +1050,23 @@ NUDGES = {
     ),
     "no_explanation": (
         "[hermes-guard] The file was delivered, but you gave the user no explanation. " + _EXPLAIN_INSTRUCTION
+    ),
+    "tick_without_progress": (
+        "[hermes-guard] BLOCKED: you are marking a step as done in tasks/current*.md but the user has NOT received a progress "
+        "message for it. The owner's rule is compulsory: FIRST call the `message` tool with a clean, formal progress update "
+        "in the user's language (*Progress Update (Step N of M)* / • Completed: <what was done, with the real result> / "
+        "• Next Step: <what starts now>), THEN tick the step. You may do both in ONE response: `message` first, the "
+        "task-file edit after it."
+    ),
+    "done_without_report": (
+        "[hermes-guard] BLOCKED: you are setting Status: DONE but the user has NOT received the final result yet. "
+        "Delivery first: call the `message` tool with the full final report (what was done, the real results, what is "
+        "open) and only AFTER it set Status: DONE (same response is fine: `message` first, the edit after it)."
+    ),
+    "done_with_open_items": (
+        "[hermes-guard] BLOCKED: you are setting Status: DONE but requirements in the task file are still unchecked. "
+        "DONE only when every requirement is [x]. Finish and tick the open ones (each after its own `message` progress "
+        "update), or set Status: BLOCKED with the exact reason and tell the user."
     ),
     "truncated_tool_call": (
         "[hermes-guard] Your last tool call was cut off because it was too long. Split the work into "
@@ -1986,6 +2193,11 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
                         "मालकाने protected ठेवली आहे. Dashboard live करायचा असेल तर मी `hdash start` वापरतो; "
                         "सिस्टम बदल हवा असेल तर तो तुम्हाला repo मध्ये करावा लागेल."}
                     ch0["finish_reason"] = "stop"
+                if reason in PROGRESS_REASONS and comp.get("_progress"):
+                    _r, _i, _ch = comp["_progress"]
+                    apply_progress_fallback(comp, payload, _r, _i, _ch)
+                    log(f"progress guard: model ignored '{_r}' after {semantic_retries} re-asks - proxy inserted the `message` call itself")
+                comp.pop("_progress", None)
                 comp.pop("_violation", None)
                 comp.pop("_open_items", None)
                 comp.pop("_task_rel", None)
