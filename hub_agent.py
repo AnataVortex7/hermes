@@ -266,6 +266,102 @@ def _terminate_proc(proc: Optional[subprocess.Popen], timeout: float = 8.0) -> N
         pass
 
 
+
+def _cleanup_detached_app_procs(project_root: Path, timeout: float = 3.0) -> List[int]:
+    """Terminates lingering detached/reparented child processes (e.g. ttyd, llm_proxy.py)
+    before restarting --exec apps so binaries aren't left holding ports or ETXTBSY locks."""
+    if not _IS_POSIX or not os.path.isdir("/proc"):
+        return []
+    my_pid = os.getpid()
+    my_ppid = os.getppid()
+    root_str = str(project_root)
+    home_picoclaw = os.path.expanduser("~/.picoclaw")
+    exact_basenames = {
+        "keep_alive.py",
+        "ram_guard.py",
+        "llm_proxy.py",
+        "picoclaw",
+        "ttyd",
+        "tsports",
+    }
+    targets: List[int] = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or pid == my_pid or pid == my_ppid:
+            continue
+        try:
+            exe = ""
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe")
+            except OSError:
+                pass
+            if exe and (
+                exe.startswith("/root/.picoclaw/")
+                or (home_picoclaw and exe.startswith(home_picoclaw + "/"))
+                or exe.startswith(os.path.join(root_str, "bin") + "/")
+            ):
+                targets.append(pid)
+                continue
+
+            # Check if reparented to PID 1 (detached orphan from previous run)
+            ppid = -1
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as sf:
+                stat_txt = sf.read()
+            rp = stat_txt.rfind(")")
+            if rp > 0:
+                fields = stat_txt[rp + 2:].split()
+                if len(fields) >= 2:
+                    ppid = int(fields[1])
+            if ppid == 1:
+                with open(f"/proc/{pid}/cmdline", "rb") as cf:
+                    argv = [a.decode("utf-8", errors="ignore") for a in cf.read().split(b"\x00") if a]
+                if not argv:
+                    continue
+                joined = " ".join(argv)
+                if "hub_agent.py" in joined:
+                    continue
+                # Match strictly by executable/script basename (never arbitrary text inside shell -c args)
+                prog0 = os.path.basename(argv[0])
+                prog1 = os.path.basename(argv[1]) if len(argv) > 1 and not argv[1].startswith("-") else ""
+                if prog0 in exact_basenames or (prog0.startswith("python") and prog1 in exact_basenames):
+                    targets.append(pid)
+        except Exception:
+            continue
+
+    killed: List[int] = []
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed.append(pid)
+        except OSError:
+            pass
+
+    if not killed:
+        return []
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        alive = []
+        for pid in killed:
+            try:
+                os.kill(pid, 0)
+                alive.append(pid)
+            except OSError:
+                pass
+        if not alive:
+            return killed
+        time.sleep(0.15)
+
+    for pid in killed:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return killed
+
+
 def resolve_path(path_str: str, project_root: Optional[Path] = None) -> Path:
     """Resolves any relative, absolute, parent, or ~ path without restrictions."""
     if not path_str or "\x00" in path_str:
@@ -978,6 +1074,9 @@ class ManagedAppSupervisor:
         with self._lock:
             old_pid = self.proc.pid if self.proc else None
             _terminate_proc(self.proc, timeout=8.0)
+            cleaned_pids = _cleanup_detached_app_procs(self.project_root, timeout=3.0)
+            if cleaned_pids:
+                _log(f"Cleaned up {len(cleaned_pids)} detached child process(es): {cleaned_pids}")
             if self.proc is not None and self.proc.returncode is not None:
                 self.last_exit_code = self.proc.returncode
             self.restart_count += 1
@@ -999,6 +1098,7 @@ class ManagedAppSupervisor:
                 "old_pid": old_pid,
                 "new_pid": self.proc.pid,
                 "restart_count": self.restart_count,
+                "cleaned_orphans": cleaned_pids,
             }
 
     def stop(self) -> None:
@@ -1321,29 +1421,94 @@ class HubAgent:
 
             elif action == "list_files":
                 sub = str(task.get("path", ".")).strip() or "."
+                recursive = bool(task.get("recursive", False))
+                max_entries = max(50, min(int(task.get("limit", 500) or 500), 1000))
                 base = resolve_path(sub, self.project_root)
+                if not base.exists():
+                    raise FileNotFoundError(f"Directory not found: {sub}")
+                if not base.is_dir():
+                    raise NotADirectoryError(f"Not a directory: {sub}")
+
                 entries: List[Dict[str, Any]] = []
-                for entry in sorted(base.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+                skip_dirs = {"node_modules", ".git", "__pycache__", ".cache", "proc", "sys", "dev"}
+
+                def _entry_info(entry: Path) -> Optional[Dict[str, Any]]:
                     try:
-                        size = entry.stat().st_size if entry.is_file() else 0
-                    except OSError:
+                        is_sym = entry.is_symlink()
+                        try:
+                            is_d = entry.is_dir()
+                        except OSError:
+                            is_d = False
                         size = 0
-                    entries.append({
-                        "name": entry.name,
-                        "path": _display_path(entry, self.project_root),
-                        "is_dir": entry.is_dir(),
-                        "size": size,
-                    })
+                        mtime = 0
+                        try:
+                            st = entry.stat() if not is_sym else entry.lstat()
+                            size = 0 if is_d else st.st_size
+                            mtime = int(st.st_mtime)
+                        except OSError:
+                            pass
+                        return {
+                            "name": entry.name,
+                            "path": _display_path(entry, self.project_root),
+                            "full_path": str(entry),
+                            "is_dir": is_d,
+                            "is_symlink": is_sym,
+                            "is_hidden": entry.name.startswith("."),
+                            "size": size,
+                            "mtime": mtime,
+                        }
+                    except OSError:
+                        return None
+
+                if recursive:
+                    base_depth = len(base.parts)
+                    max_depth = max(1, min(int(task.get("depth", 4) or 4), 6))
+                    for cur_root, dirnames, filenames in os.walk(str(base), topdown=True, followlinks=False):
+                        cur_p = Path(cur_root)
+                        depth = len(cur_p.parts) - base_depth
+                        if depth >= max_depth:
+                            dirnames[:] = []
+                        else:
+                            dirnames[:] = sorted(
+                                [d for d in dirnames if d not in skip_dirs],
+                                key=str.lower,
+                            )
+                        for name in sorted(filenames, key=str.lower):
+                            info = _entry_info(cur_p / name)
+                            if info:
+                                info["name"] = _display_path(cur_p / name, base)
+                                entries.append(info)
+                            if len(entries) >= max_entries:
+                                break
+                        if len(entries) >= max_entries:
+                            break
+                else:
+                    children = []
+                    for entry in base.iterdir():
+                        info = _entry_info(entry)
+                        if info:
+                            children.append(info)
+                    entries = sorted(children, key=lambda x: (not x["is_dir"], x["name"].lower()))
+
                 result["ok"] = True
+                result["stdout"] = f"DIR:{base}"
                 result["data"] = entries
 
             elif action == "read_file":
                 p = resolve_path(str(task["path"]), self.project_root)
+                if not p.exists():
+                    raise FileNotFoundError(f"File not found: {task['path']}")
+                raw_size = p.stat().st_size
                 content = p.read_text(encoding="utf-8", errors="replace")
+                limit = 512000
+                truncated = len(content) > limit
                 result["ok"] = True
                 result["data"] = {
                     "path": _display_path(p, self.project_root),
-                    "content": _truncate(content, 256000),
+                    "full_path": str(p),
+                    "size": raw_size,
+                    "truncated": truncated,
+                    "content": _truncate(content, limit),
                 }
 
             elif action == "write_file":
