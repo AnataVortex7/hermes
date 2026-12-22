@@ -443,11 +443,10 @@ def _normalize_public_url(raw: str) -> str:
     return f"https://{val}"
 
 
-def _detect_public_url() -> str:
+def _detect_deploy_url() -> str:
+    """Strictly detects the hosting platform's own deploy URL (ignores custom PUBLIC_URL/worker proxies)."""
     env = os.environ
     for key in (
-        "HUB_PUBLIC_URL",
-        "PUBLIC_URL",
         "RENDER_EXTERNAL_URL",
         "KOYEB_PUBLIC_DOMAIN",
         "SPACE_HOST",
@@ -457,6 +456,18 @@ def _detect_public_url() -> str:
         if val:
             return _normalize_public_url(val)
     return ""
+
+
+def _detect_public_url() -> str:
+    env = os.environ
+    for key in (
+        "HUB_PUBLIC_URL",
+        "PUBLIC_URL",
+    ):
+        val = env.get(key, "").strip()
+        if val:
+            return _normalize_public_url(val)
+    return _detect_deploy_url()
 
 
 def _detect_git_info(project_root: Path) -> Tuple[str, str]:
@@ -660,6 +671,7 @@ def _parse_quick_links_env(raw: str) -> List[Dict[str, str]]:
 
 def _collect_project_meta(project_root: Path) -> Dict[str, Any]:
     platform_name = _detect_hosting_platform()
+    deploy_url = _detect_deploy_url()
     public_url = _detect_public_url()
     git_repo, git_branch = _detect_git_info(project_root)
     port = _detect_listening_port()
@@ -701,6 +713,7 @@ def _collect_project_meta(project_root: Path) -> Dict[str, Any]:
     return {
         "hosting_platform": platform_name,
         "public_url": public_url,
+        "deploy_url": deploy_url,
         "git_repo": git_repo,
         "git_branch": git_branch,
         "port": port,
