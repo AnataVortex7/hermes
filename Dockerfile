@@ -119,6 +119,8 @@ COPY restore_progress.py /app/restore_progress.py
 COPY backup_status.py /app/backup_status.py
 COPY ram_guard.py /app/ram_guard.py
 COPY start.sh /app/start.sh
+COPY hub_agent.py /app/hub_agent.py
+ENV PROJECT_NAME="hermes-main"
 COPY setup_picoclaw.py /app/setup_picoclaw.py
 COPY llm_proxy.py /app/llm_proxy.py
 COPY notify.py /app/notify.py
@@ -145,5 +147,5 @@ ENV NODE_OPTIONS="--max-old-space-size=256"
 ENV MALLOC_ARENA_MAX=2
 
 EXPOSE 10000
-
-CMD ["/app/start.sh"]
+CMD ["python3", "/app/hub_agent.py", "--exec", "/app/start.sh"]
+# CMD ["/app/start.sh"]
