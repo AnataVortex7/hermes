@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import socket
 import shlex
 import subprocess
@@ -252,17 +253,54 @@ def main() -> None:
     picoclaw_timeout = total_budget + 120
     proxy_env["LLM_TOTAL_BUDGET"] = str(total_budget)
 
+    # Cleanly stop any previous llm_proxy supervisor from an earlier in-container run so updated
+    # LLM_* / PERSONA_* env vars from /config take effect immediately (no stale proxy holding the port).
+    proxy_pidfile = Path("/tmp/hermes_llm_proxy.pid")
+    if proxy_pidfile.is_file():
+        try:
+            old_pgid = int(proxy_pidfile.read_text(encoding="utf-8").strip())
+            if old_pgid > 0:
+                try:
+                    os.killpg(old_pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                deadline = time.time() + 3.0
+                while time.time() < deadline:
+                    try:
+                        os.killpg(old_pgid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.1)
+                else:
+                    try:
+                        os.killpg(old_pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        except (ValueError, OSError):
+            pass
+    # Fallback: if an older llm_proxy.py without a pidfile is still bound to proxy_port, stop it cleanly.
+    if wait_for_port("127.0.0.1", proxy_port, timeout=0.3):
+        subprocess.run(["pkill", "-TERM", "-f", str(proxy_script)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 3.0
+        while time.time() < deadline and wait_for_port("127.0.0.1", proxy_port, timeout=0.15):
+            time.sleep(0.1)
+
     # The proxy is supervised: if it ever crashes (OOM, bug) it is restarted within 2 s instead of leaving every
     # later request with "connection refused" (= the job silently stops).
     supervisor = (
-        f"while true; do {shlex.quote(sys.executable)} {shlex.quote(str(proxy_script))}; "
+        f"while [ ! -f /tmp/shutting_down ]; do {shlex.quote(sys.executable)} {shlex.quote(str(proxy_script))}; "
+        f"[ -f /tmp/shutting_down ] && break; "
         f"echo \"[guard] llm_proxy exited with $? - restarting\" >> /tmp/stream_proxy.log; sleep 2; done"
     )
-    subprocess.Popen(
+    proxy_proc = subprocess.Popen(
         ["bash", "-c", supervisor],
         env=proxy_env,          # stdout/stderr inherited -> `[guard] model=...` lines show up in Koyeb logs
         start_new_session=True,
     )
+    try:
+        proxy_pidfile.write_text(f"{proxy_proc.pid}\n", encoding="utf-8")
+    except OSError:
+        pass
 
     if not wait_for_port("127.0.0.1", proxy_port):
         print("Error: local stream proxy failed to start. Check /tmp/stream_proxy.log", file=sys.stderr)

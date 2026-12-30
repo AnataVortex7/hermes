@@ -412,8 +412,58 @@ def progress(**fields):
         pass
 
 
+def _extract_member_atomic(tar, m, dest, idx):
+    """Extract a single tar member safely without failing on ETXTBSY (running binaries like ttyd) or read-only files."""
+    if m.isdir():
+        if os.path.lexists(dest) and (not os.path.isdir(dest) or os.path.islink(dest)):
+            os.unlink(dest)
+        os.makedirs(dest, exist_ok=True)
+        return (dest, m.mode, m.mtime)
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, exist_ok=True)
+    if os.path.isdir(dest) and not os.path.islink(dest):
+        shutil.rmtree(dest)
+    if m.isfile():
+        tmp = os.path.join(parent, f".tgbak-tmp-{os.getpid()}-{idx}")
+        try:
+            src = tar.extractfile(m)
+            if src is not None:
+                with src, open(tmp, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                try:
+                    os.chmod(tmp, m.mode & 0o7777)
+                except OSError:
+                    pass
+                try:
+                    os.utime(tmp, (m.mtime, m.mtime))
+                except OSError:
+                    pass
+                os.replace(tmp, dest)
+        except Exception:
+            _rm(tmp)
+            raise
+        return None
+    if m.issym():
+        tmp = os.path.join(parent, f".tgbak-tmp-{os.getpid()}-{idx}")
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            os.symlink(m.linkname, tmp)
+            os.replace(tmp, dest)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return None
+    tar.extract(m, path=HOME)
+    return None
+
+
 def safe_extract(archive, on_progress):
     total = None
+    dirs_meta = []
     with tarfile.open(archive, "r:gz") as tar:
         members = tar.getmembers()
         total = len(members)
@@ -423,13 +473,27 @@ def safe_extract(archive, on_progress):
             first = name.split(os.sep)[0]
             bad = (name.startswith("..") or os.path.isabs(name) or first not in ROOTS
                    or m.isdev() or m.islnk())
-            dest = os.path.realpath(os.path.join(HOME, name))
-            if bad or not (dest == base or dest.startswith(base + os.sep)):
+            dest_logical = os.path.join(HOME, name)
+            parent_real = os.path.realpath(os.path.dirname(dest_logical))
+            dest_check = os.path.join(parent_real, os.path.basename(dest_logical))
+            if bad or not (dest_check == base or dest_check.startswith(base + os.sep)):
                 log(f"WARNING: skipping unsafe archive entry {m.name!r}")
                 continue
-            tar.extract(m, path=HOME)
+            dmeta = _extract_member_atomic(tar, m, dest_logical, i)
+            if dmeta is not None:
+                dirs_meta.append(dmeta)
             if i % 500 == 0 or i == total:
                 on_progress(i, total)
+    # Apply directory permissions/mtimes deepest-first so restrictive modes never block child extraction
+    for dpath, dmode, dmtime in sorted(dirs_meta, key=lambda x: len(x[0]), reverse=True):
+        try:
+            os.chmod(dpath, dmode & 0o7777)
+        except OSError:
+            pass
+        try:
+            os.utime(dpath, (dmtime, dmtime))
+        except OSError:
+            pass
     return total
 
 

@@ -28,6 +28,7 @@ so a broken restore can never overwrite the good archive on Drive).
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -234,24 +235,89 @@ def cmd_pack(mode="full"):
     return 0
 
 
+def _extract_member_atomic(tf, m, dest, idx):
+    """Extract a tar member atomically so running executables never fail with ETXTBSY."""
+    if m.isdir():
+        if os.path.lexists(dest) and (not os.path.isdir(dest) or os.path.islink(dest)):
+            os.unlink(dest)
+        os.makedirs(dest, exist_ok=True)
+        return (dest, m.mode, m.mtime)
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, exist_ok=True)
+    if os.path.isdir(dest) and not os.path.islink(dest):
+        shutil.rmtree(dest)
+    if m.isfile():
+        tmp = os.path.join(parent, f".persist-tmp-{os.getpid()}-{idx}")
+        try:
+            src = tf.extractfile(m)
+            if src is not None:
+                with src, open(tmp, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                try:
+                    os.chmod(tmp, m.mode & 0o7777)
+                except OSError:
+                    pass
+                try:
+                    os.utime(tmp, (m.mtime, m.mtime))
+                except OSError:
+                    pass
+                os.replace(tmp, dest)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        return None
+    if m.issym():
+        tmp = os.path.join(parent, f".persist-tmp-{os.getpid()}-{idx}")
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            os.symlink(m.linkname, tmp)
+            os.replace(tmp, dest)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return None
+    tf.extract(m, path=ROOT)
+    return None
+
+
 def cmd_unpack():
     if not ENABLED or not os.path.exists(ARCHIVE):
         return 0
     t0 = time.time()
     done = skipped = failed = 0
+    dirs_meta = []
     try:
         with tarfile.open(ARCHIVE, "r:gz") as tf:
-            for m in tf:
+            for idx, m in enumerate(tf, 1):
                 lp = os.path.normpath("/" + m.name.lstrip("/"))
                 if ".." in m.name.split("/") or not allowed(lp) or m.isdev() or m.isfifo():
                     skipped += 1
                     continue
                 m.name = lp.lstrip("/")
+                dest = real(lp)
                 try:
-                    tf.extract(m, path=ROOT)
+                    dmeta = _extract_member_atomic(tf, m, dest, idx)
+                    if dmeta is not None:
+                        dirs_meta.append(dmeta)
                     done += 1
                 except (OSError, tarfile.TarError):
                     failed += 1
+        for dpath, dmode, dmtime in sorted(dirs_meta, key=lambda x: len(x[0]), reverse=True):
+            try:
+                os.chmod(dpath, dmode & 0o7777)
+            except OSError:
+                pass
+            try:
+                os.utime(dpath, (dmtime, dmtime))
+            except OSError:
+                pass
     except (tarfile.TarError, OSError, EOFError) as ex:
         print(f"[persist] system archive is unreadable ({ex}) - NOT touching Drive's copy this run", file=sys.stderr)
         return 1

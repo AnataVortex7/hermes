@@ -235,5 +235,52 @@ class TgBackupTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)             # an unreachable server must NEVER look like "fresh start"
 
 
+    def test_restore_succeeds_while_binary_is_running_no_etxtbsy(self):
+        """Restoring over a currently executing binary (like webterm/ttyd) must NOT fail with Errno 26 Text file busy."""
+        import shutil, stat
+        sleep_bin = shutil.which("sleep")
+        if not sleep_bin:
+            self.skipTest("sleep binary not found")
+        Fake.backups.clear()
+        home = tempfile.mkdtemp()
+        ttyd = os.path.join(home, ".picoclaw/workspace/dashboards/webterm/ttyd")
+        os.makedirs(os.path.dirname(ttyd), exist_ok=True)
+        shutil.copy2(sleep_bin, ttyd)
+        os.chmod(ttyd, 0o755)
+        self.assertEqual(self.run_helper(home, "pack", "quick").returncode, 0)
+
+        # Launch the exact binary so Linux holds its text inode busy (ETXTBSY on in-place open('wb'))
+        proc = subprocess.Popen([ttyd, "30"])
+        try:
+            r = self.run_helper(home, "restore")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn("Text file busy", r.stdout + r.stderr)
+            self.assertIsNone(proc.poll())  # running process was not killed
+            self.assertTrue(os.stat(ttyd).st_mode & stat.S_IXUSR)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def test_restore_overwrites_readonly_file_and_symlink_atomically(self):
+        Fake.backups.clear()
+        home = tempfile.mkdtemp()
+        ro = os.path.join(home, ".picoclaw/workspace/ro.txt")
+        self.w(home, ".picoclaw/workspace/ro.txt", "v1")
+        os.chmod(ro, 0o444)
+        link = os.path.join(home, ".picoclaw/workspace/link.txt")
+        os.symlink("ro.txt", link)
+        self.assertEqual(self.run_helper(home, "pack", "quick").returncode, 0)
+
+        # Re-restore onto the same directory with existing 0444 file and symlink
+        r = self.run_helper(home, "restore")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(ro) as fh:
+            self.assertEqual(fh.read(), "v1")
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), "ro.txt")
+
 if __name__ == "__main__":
     unittest.main()

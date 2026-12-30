@@ -21,6 +21,33 @@ rm -f /tmp/shutting_down /tmp/restore_progress.json /tmp/restore.log /tmp/setup_
 # (kept if it already exists, so a supervisor re-running this script in the same container does not forget earlier changes)
 [ -f /tmp/persist.boot ] || : > /tmp/persist.boot
 
+# Helper to stop a tracked background loop/process cleanly on in-container config reloads
+stop_pidfile() {
+  local pf="$1" pid
+  [ -f "$pf" ] || return 0
+  pid=$(cat "$pf" 2>/dev/null)
+  rm -f "$pf"
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    pkill -TERM -P "$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    pkill -KILL -P "$pid" 2>/dev/null || true
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+}
+
+# Stop any leftover daemons from a previous in-container start.sh run so new /config env vars apply cleanly
+stop_pidfile /tmp/hermes_keep_alive.pid
+stop_pidfile /tmp/hermes_ram_guard.pid
+stop_pidfile /tmp/hermes_sync.pid
+stop_pidfile /tmp/hermes_picoclaw.pid
+
+KEEP_ALIVE_PID=""
+RAM_GUARD_PID=""
+
 # 1. START KEEP-ALIVE SERVER INSTANTLY
 if [ -f /app/keep_alive.py ]; then
   echo ">> Starting keep-alive HTTP server immediately..."
@@ -33,6 +60,8 @@ if [ -f /app/keep_alive.py ]; then
       sleep 2
     done
   ) &
+  KEEP_ALIVE_PID=$!
+  echo "$KEEP_ALIVE_PID" > /tmp/hermes_keep_alive.pid
 fi
 
 # 1a. RAM GUARD: kills the agent job that spikes RAM >= 91% (before the Linux OOM killer), supervised.
@@ -43,6 +72,8 @@ if [ -f /app/ram_guard.py ] && [ "${RAM_GUARD:-1}" != "0" ]; then
       sleep 2
     done
   ) &
+  RAM_GUARD_PID=$!
+  echo "$RAM_GUARD_PID" > /tmp/hermes_ram_guard.pid
 fi
 
 BOOT_TS=$(date +%s)
@@ -84,9 +115,25 @@ print("\n\n".join(out) if out else "(कोणताही error log साप�
 PY
 }
 
+# Detect in-container restart (e.g., config/env change without container recreate):
+# /tmp/tg_restore_done is created ONLY after a successful restore (or genuine fresh start) in this container.
+# When it exists and local state is still on disk (and FORCE_RESTORE != 1), skip redundant tgstorage restore
+# so newer local data is preserved and startup is instant.
+LOCAL_STATE_READY=0
+if [ "${FORCE_RESTORE:-0}" != "1" ] && [ -f /tmp/tg_restore_done ]; then
+  if [ -n "$(find ~/.picoclaw ~/.picow_clow -mindepth 1 -maxdepth 2 -print -quit 2>/dev/null)" ] \
+     || [ "$(cat /tmp/tg_restore_done 2>/dev/null)" = "fresh" ]; then
+    LOCAL_STATE_READY=1
+  fi
+fi
+
 if [ "${NOTIFY_ON_BOOT:-1}" = "1" ]; then
-  notify "🔄 Server restart झाला. tgstorage (Telegram) वरून history restore सुरू आहे...
+  if [ "$LOCAL_STATE_READY" = "1" ]; then
+    notify "🔄 Config/process restart झाला (same container — disk वरचा data आधीपासून आहे). tgstorage restore skip करून PicoClaw लगेच start होतोय..."
+  else
+    notify "🔄 Server restart झाला. tgstorage (Telegram) वरून history restore सुरू आहे...
 PicoClaw अजून start केलेला नाही - restore पूर्ण झाल्यावर 'ready' message येईल, तोपर्यंत message पाठवू नका."
+  fi
 fi
 
 # 1b. TAILSCALE (background, userspace mode: works on Koyeb without TUN/NET_ADMIN)
@@ -100,16 +147,29 @@ case "$TAILSCALE_AUTHKEY" in
   *) echo ">> [tailscale] TAILSCALE_AUTHKEY does not look like a Tailscale key (tskey-auth-...) - tailscaled is NOT started"
      touch /tmp/tailscale/disabled; TAILSCALE_AUTHKEY="" ;;
 esac
-if [ -n "$TAILSCALE_AUTHKEY" ] && command -v tailscaled >/dev/null 2>&1; then
+TS_CFG_HASH=$(printf '%s|%s|%s|%s' "$TAILSCALE_AUTHKEY" "${TAILSCALE_HOSTNAME:-hermes}" "${TAILSCALE_PORTS:-10000,18790,18800,${FS_PORT:-8765}}" "${FS_PORT:-8765}" | sha256sum 2>/dev/null | awk '{print $1}')
+TS_REUSE=0
+if [ -n "$TAILSCALE_AUTHKEY" ] && [ -S /tmp/tailscale/tailscaled.sock ] && [ -f /tmp/tailscale/config.hash ] \
+   && [ "$(cat /tmp/tailscale/config.hash 2>/dev/null)" = "$TS_CFG_HASH" ] \
+   && [ -f /tmp/tailscale/tailscaled.pid ] && kill -0 "$(cat /tmp/tailscale/tailscaled.pid 2>/dev/null)" 2>/dev/null; then
+  TS_REUSE=1
+  echo ">> [tailscale] already connected with unchanged config - keeping existing tunnel alive"
+fi
+if [ "$TS_REUSE" = "0" ] && [ -n "$TAILSCALE_AUTHKEY" ] && command -v tailscaled >/dev/null 2>&1; then
+  stop_pidfile /tmp/tailscale/tsports.pid
+  stop_pidfile /tmp/tailscale/tailscaled.pid
+  rm -f /tmp/tailscale/tailscaled.sock
   (
     TS_SOCK=/tmp/tailscale/tailscaled.sock
     TS="tailscale --socket=$TS_SOCK"
     mkdir -p /tmp/tailscale
+    echo "$TS_CFG_HASH" > /tmp/tailscale/config.hash
     echo ">> [tailscale] starting tailscaled (userspace)..."
     GOGC="${TAILSCALED_GOGC:-50}" GOMEMLIMIT="${TAILSCALED_GOMEMLIMIT:-48MiB}" \
       tailscaled --tun=userspace-networking --state=mem: --socket="$TS_SOCK" \
       --socks5-server=localhost:1055 >/tmp/tailscale/tailscaled.log 2>&1 &
     TSD_PID=$!
+    echo "$TSD_PID" > /tmp/tailscale/tailscaled.pid
     for _ in $(seq 1 30); do [ -S "$TS_SOCK" ] && break; sleep 1; done
     if timeout 90 $TS up --auth-key="$TAILSCALE_AUTHKEY" \
          --hostname="${TAILSCALE_HOSTNAME:-hermes}" --accept-dns=false; then
@@ -124,6 +184,7 @@ if [ -n "$TAILSCALE_AUTHKEY" ] && command -v tailscaled >/dev/null 2>&1; then
       # publish EVERY listening port (PicoClaw gateway/UI, dashboards, ...) automatically + index page on :8099
       echo ">> [tailscale] starting port watcher (all listening ports -> tailnet)"
       tsports watch >> /tmp/tsports.log 2>&1 &
+      echo "$!" > /tmp/tailscale/tsports.pid
     else
       echo ">> [tailscale] 'tailscale up' failed - last log lines:"
       tail -n 15 /tmp/tailscale/tailscaled.log 2>/dev/null
@@ -134,8 +195,11 @@ if [ -n "$TAILSCALE_AUTHKEY" ] && command -v tailscaled >/dev/null 2>&1; then
       fi
     fi
   ) &
-elif [ -n "$TAILSCALE_AUTHKEY" ]; then
+elif [ "$TS_REUSE" = "0" ] && [ -n "$TAILSCALE_AUTHKEY" ]; then
   echo ">> [tailscale] TAILSCALE_AUTHKEY set but tailscaled binary is missing"
+elif [ -z "$TAILSCALE_AUTHKEY" ]; then
+  stop_pidfile /tmp/tailscale/tsports.pid
+  stop_pidfile /tmp/tailscale/tailscaled.pid
 fi
 
 mkdir -p ~/.picow_clow ~/.picoclaw
@@ -196,8 +260,13 @@ do_restore() {
 SYNC_SAFE=0
 RESTORE_OK=0
 RESTORE_SECS=0
+RESTORE_SKIPPED=0
 CLEAN_START=0
-if [ "$TG_OK" = "1" ]; then
+if [ "$LOCAL_STATE_READY" = "1" ]; then
+  echo ">> [tgbak] Local disk state already restored in this container (/tmp/tg_restore_done) - skipping redundant tgstorage restore."
+  SYNC_SAFE=1; RESTORE_OK=1; RESTORE_SKIPPED=1
+  progress_stage restored "Local disk state already present - skipped tgstorage restore"
+elif [ "$TG_OK" = "1" ]; then
   # PicoClaw is NOT started until the restore has fully succeeded; a failed restore is retried
   # (otherwise it would start with an empty history and the next backup would replace the good one).
   #   After RESTORE_MAX_ATTEMPTS (default 2) failed attempts PicoClaw starts with a CLEAN history
@@ -214,6 +283,11 @@ if [ "$TG_OK" = "1" ]; then
       cat /tmp/restore.log
       SYNC_SAFE=1; RESTORE_OK=1
       RESTORE_SECS=$(( $(date +%s) - RESTORE_START ))
+      if grep -q "no backup exists yet" /tmp/restore.log 2>/dev/null; then
+        echo "fresh" > /tmp/tg_restore_done
+      else
+        date +%s > /tmp/tg_restore_done
+      fi
       echo ">> Restore OK (${RESTORE_SECS}s)."
       break
     fi
@@ -249,17 +323,22 @@ else
 fi
 
 mkdir -p "$PYTHONUSERBASE"
-mkdir -p "$PYTHONUSERBASE"
 
 # 3a. Put back everything you created/changed with the terminal or the file manager (persist.py, one archive).
 # PERSIST_SAFE=1 only when this worked: if the archive is unreadable the backup copy is left alone (never overwritten).
 PERSIST_SAFE=0
 if [ "${PERSIST_ENABLED:-1}" != "0" ] && [ "$RESTORE_OK" = "1" ]; then
-  progress_stage unpacking "Restoring your saved files and folders..."
-  if python3 /app/persist.py unpack; then
+  if [ "$RESTORE_SKIPPED" = "1" ] && [ -f /tmp/persist_unpack_done ]; then
+    echo ">> [persist] System files already unpacked in this container - skipping redundant unpack."
     PERSIST_SAFE=1
   else
-    notify "⚠️ तुझ्या saved files चा archive (system.tar.gz) वाचता आला नाही. tgstorage वरची जुनी copy सुरक्षित ठेवण्यासाठी या run मध्ये ती overwrite होणार नाही."
+    progress_stage unpacking "Restoring your saved files and folders..."
+    if python3 /app/persist.py unpack; then
+      PERSIST_SAFE=1
+      date +%s > /tmp/persist_unpack_done
+    else
+      notify "⚠️ तुझ्या saved files चा archive (system.tar.gz) वाचता आला नाही. tgstorage वरची जुनी copy सुरक्षित ठेवण्यासाठी या run मध्ये ती overwrite होणार नाही."
+    fi
   fi
 fi
 
@@ -336,6 +415,7 @@ sync_to_cloud quick
   done
 ) &
 SYNC_PID=$!
+echo "$SYNC_PID" > /tmp/hermes_sync.pid
 
 # 5. Trap for graceful shutdown
 APP_PID=""
@@ -346,8 +426,15 @@ cleanup() {
   echo ">> Container shutting down. Performing final sync..."
   [ -n "$TAIL_PID" ] && kill "$TAIL_PID" 2>/dev/null || true
   [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null || true
+  stop_pidfile /tmp/hermes_keep_alive.pid
+  stop_pidfile /tmp/hermes_ram_guard.pid
+  if [ -f /tmp/hermes_llm_proxy.pid ]; then
+    LPID=$(cat /tmp/hermes_llm_proxy.pid 2>/dev/null)
+    [ -n "$LPID" ] && kill -TERM -- -"$LPID" 2>/dev/null || true
+  fi
   kill $SYNC_PID 2>/dev/null || true
   pkill -TERM -P "$SYNC_PID" 2>/dev/null || true     # a backup from the loop would otherwise race the final one
+  rm -f /tmp/hermes_sync.pid /tmp/hermes_picoclaw.pid
   sync_to_cloud quick
   exit 0
 }
@@ -364,6 +451,7 @@ if command -v picoclaw >/dev/null 2>&1 && run_logged /tmp/setup_picoclaw.log pyt
   TAIL_PID=$!
   GOGC="${PICOCLAW_GOGC:-50}" GOMEMLIMIT="${PICOCLAW_GOMEMLIMIT:-200MiB}" picoclaw gateway >> /tmp/picoclaw.log 2>&1 &
   APP_PID=$!
+  echo "$APP_PID" > /tmp/hermes_picoclaw.pid
   # bring back dashboards published earlier with `hdash start` (waits for Tailscale itself)
   ( hdash restore >> /tmp/dash.log 2>&1 & ) 2>/dev/null
 
@@ -392,7 +480,10 @@ PY
 )
     PKGS=$(cat "$INST/pip.list" 2>/dev/null | wc -l)
     FILES=$(find ~/.picoclaw ~/.picow_clow -type f 2>/dev/null | wc -l)
-    if [ "$READY" = "1" ] && [ "$RESTORE_OK" = "1" ]; then
+    if [ "$READY" = "1" ] && [ "$RESTORE_SKIPPED" = "1" ]; then
+      notify "✅ PicoClaw ready! Disk वरचा आधीचा data वापरून restart झाला (tgstorage restore ची गरज पडली नाही).
+⏱ एकूण boot: ${TOTAL}s | 📁 Files: ${FILES} | ⏰ Cron jobs: ${JOBS} | 📦 Persisted pip pkgs: ${PKGS}"
+    elif [ "$READY" = "1" ] && [ "$RESTORE_OK" = "1" ]; then
       notify "✅ PicoClaw ready! Restore पूर्ण, history आणि सगळं परत आलंय. आता message पाठवू शकता.
 ⏱ Restore: ${RESTORE_SECS}s | एकूण boot: ${TOTAL}s
 📁 Restored files: ${FILES} | ⏰ Cron jobs: ${JOBS} | 📦 Persisted pip pkgs: ${PKGS}"
@@ -450,6 +541,7 @@ ${ERR_LOG}"
     sleep 3
     GOGC="${PICOCLAW_GOGC:-50}" GOMEMLIMIT="${PICOCLAW_GOMEMLIMIT:-200MiB}" picoclaw gateway >> /tmp/picoclaw.log 2>&1 &
     APP_PID=$!
+    echo "$APP_PID" > /tmp/hermes_picoclaw.pid
     RUN_START=$(date +%s)
   done
 elif [ -f /app/main.py ]; then
