@@ -1,22 +1,25 @@
-"""webguard.py - ONE password + ONE brute-force limiter for everything that is reachable on the public port.
+"""webguard.py - ONE password + ONE recurring escalating brute-force limiter for everything on the public port.
 
 Entry points that share it (so 2 wrong tries on one and 1 on another still add up to 3):
+  * the /config file manager & editor
   * the /<port>/ reverse proxy (every internal port of this server)
   * the /picoclaw route (HTTP Basic, UI_BASIC_AUTH)
   * the dashboard's login form  /_login
 
-Password: the one this project already uses - the part after the first ':' of the UI_BASIC_AUTH env var
-("user:password"). Nothing is hard-coded and no new variable is needed. If UI_BASIC_AUTH is not set the
-protected routes are switched OFF (fail closed), never left open.
+Password: the part after the first ':' of UI_BASIC_AUTH ("user:password"). If UI_BASIC_AUTH is not set,
+protected routes fail closed.
 
-Brute force: GUARD_MAX_FAIL (default 3) wrong passwords from one IP -> that IP is blocked for
-GUARD_BLOCK_HOURS (default 3) hours. The state is kept in a small JSON file (GUARD_FILE, default
-/tmp/webguard.json) so a process restart does not give an attacker a fresh set of tries.
+Recurring escalating brute-force block (no warning before block):
+  * GUARD_MAX_FAIL (default 3) wrong passwords from one IP -> blocked without prior warning:
+      1st block:  30 min
+      2nd block:  90 min
+      3rd+ block: 180 min
+  * Schedule configurable via GUARD_BLOCK_SCHEDULE_MINS (default "30,90,180").
+  * State is persisted in GUARD_FILE (default /tmp/webguard.json) and auto-reloaded when modified externally
+    (e.g. by the Telegram /unlock command), so unlocking takes effect immediately without a restart.
 
 Client IP: behind a reverse proxy (Koyeb / Render / Cloudflare) the socket address is the proxy, not the visitor.
-GUARD_TRUST_PROXY (default 1) = number of proxies in front of us; the IP is taken from the RIGHT side of
-X-Forwarded-For (the entry added by OUR proxy - the left side can be forged by the visitor).
-0 = no proxy, use the socket address.
+GUARD_TRUST_PROXY (default 1) = number of proxies in front of us; IP is taken from the RIGHT side of X-Forwarded-For.
 """
 import hashlib
 import hmac
@@ -27,7 +30,26 @@ import threading
 import time
 
 MAX_FAIL = max(1, int(os.environ.get("GUARD_MAX_FAIL", "3") or 3))
-BLOCK_SECS = int(float(os.environ.get("GUARD_BLOCK_HOURS", "3") or 3) * 3600)
+
+
+def _parse_schedule_mins(raw):
+    out = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            mins = float(part)
+            if mins > 0:
+                out.append(int(mins * 60))
+        except ValueError:
+            pass
+    return tuple(out) if out else (30 * 60, 90 * 60, 180 * 60)
+
+
+DEFAULT_BLOCK_SCHEDULE = _parse_schedule_mins(os.environ.get("GUARD_BLOCK_SCHEDULE_MINS", "30,90,180"))
+BLOCK_SECS = DEFAULT_BLOCK_SCHEDULE[0]
+STRIKE_MEMORY_SECS = int(float(os.environ.get("GUARD_STRIKE_MEMORY_HOURS", "24") or 24) * 3600)
 TRUST_PROXY = max(0, int(os.environ.get("GUARD_TRUST_PROXY", "1") or 0))
 STATE_FILE = os.environ.get("GUARD_FILE", "/tmp/webguard.json")
 COOKIE = "hx_auth"
@@ -45,15 +67,22 @@ def _digest(s):
 
 class Guard:
     def __init__(self, auth_fn=auth_from_env, state_file=None, max_fail=None, block_secs=None,
-                 trust_proxy=None, now=time.time):
+                 block_schedule=None, trust_proxy=None, now=time.time):
         self._auth_fn = auth_fn               # returns "user:password" (read every time, so a change takes effect at once)
         self.state_file = STATE_FILE if state_file is None else state_file
         self.max_fail = MAX_FAIL if max_fail is None else max_fail
-        self.block_secs = BLOCK_SECS if block_secs is None else block_secs
+        if block_schedule is not None:
+            self.block_schedule = tuple(max(1, int(s)) for s in block_schedule)
+        elif block_secs is not None:
+            self.block_schedule = (max(1, int(block_secs)),)
+        else:
+            self.block_schedule = DEFAULT_BLOCK_SCHEDULE
+        self.block_secs = self.block_schedule[0]
         self.trust_proxy = TRUST_PROXY if trust_proxy is None else trust_proxy
         self.now = now
         self._lock = threading.Lock()
-        self._state = {}                      # ip -> {"n": wrong attempts, "until": blocked-until epoch, "t": last fail}
+        self._state = {}                      # ip -> {"n": wrong attempts, "until": epoch, "t": last fail, "strikes": count}
+        self._mtime_ns = None
         self._load()
 
     # ── configuration ──
@@ -66,29 +95,53 @@ class Guard:
     def enabled(self):
         return bool(self.password)
 
-    # ── persistence ──
+    # ── persistence (auto-reloads when /unlock updates STATE_FILE from another process) ──
+    def _file_mtime_ns(self):
+        try:
+            return os.stat(self.state_file).st_mtime_ns
+        except OSError:
+            return None
+
+    def _sync_if_changed(self):
+        mt = self._file_mtime_ns()
+        if mt != self._mtime_ns:
+            self._load()
+
     def _load(self):
         try:
+            st = os.stat(self.state_file)
             with open(self.state_file, encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 self._state = {k: v for k, v in data.items() if isinstance(v, dict)}
+            else:
+                self._state = {}
+            self._mtime_ns = st.st_mtime_ns
+        except FileNotFoundError:
+            self._state = {}
+            self._mtime_ns = None
         except Exception:
             self._state = {}
+            self._mtime_ns = self._file_mtime_ns()
 
     def _save(self):
         try:
-            tmp = self.state_file + ".tmp"
+            parent = os.path.dirname(self.state_file)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{self.state_file}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(self._state, f)
             os.replace(tmp, self.state_file)
+            self._mtime_ns = self._file_mtime_ns()
         except Exception:
             pass                               # a read-only disk must never break the login itself
 
     def _prune(self):
         t = self.now()
+        max_keep = max(STRIKE_MEMORY_SECS, max(self.block_schedule))
         for ip in [k for k, v in self._state.items()
-                   if v.get("until", 0) <= t and t - v.get("t", 0) > self.block_secs]:
+                   if v.get("until", 0) <= t and t - v.get("t", 0) > max_keep]:
             self._state.pop(ip, None)
 
     # ── client ip ──
@@ -105,58 +158,99 @@ class Guard:
                 continue
         return "unknown"
 
-    # ── brute force ──
+    # ── brute force (recurring escalating blocks: 30m -> 90m -> 180m) ──
     def blocked_for(self, ip):
         """seconds this IP is still blocked (0 = not blocked)."""
         with self._lock:
+            self._sync_if_changed()
             v = self._state.get(ip)
             if not v:
                 return 0
             left = int(v.get("until", 0) - self.now())
             if left > 0:
                 return left
-            if v.get("n", 0) >= self.max_fail:      # block is over -> fresh set of tries
-                self._state.pop(ip, None)
+            if v.get("n", 0) >= self.max_fail:
+                # Block expired -> fresh set of tries, while KEEPING 'strikes' so the next block escalates
+                v["n"] = 0
+                v["until"] = 0
                 self._save()
             return 0
 
     def attempts_left(self, ip):
         with self._lock:
+            self._sync_if_changed()
             v = self._state.get(ip) or {}
             if v.get("until", 0) > self.now():
                 return 0
-            return max(0, self.max_fail - int(v.get("n", 0)))
+            n = int(v.get("n", 0))
+            if n >= self.max_fail:
+                n = 0
+            return max(0, self.max_fail - n)
 
     def record_fail(self, ip):
         """-> (attempts_left, blocked_seconds)"""
         with self._lock:
+            self._sync_if_changed()
             self._prune()
-            v = self._state.setdefault(ip, {"n": 0, "until": 0, "t": 0})
-            if v.get("until", 0) <= self.now() and v.get("n", 0) >= self.max_fail:
-                v["n"] = 0                           # an old, finished block
+            t = self.now()
+            v = self._state.setdefault(ip, {"n": 0, "until": 0, "t": 0, "strikes": 0})
+            if v.get("until", 0) <= t and v.get("n", 0) >= self.max_fail:
+                v["n"] = 0                           # previous block finished; keep 'strikes' for escalation
+                v["until"] = 0
             v["n"] = int(v.get("n", 0)) + 1
-            v["t"] = self.now()
+            v["t"] = t
+            blocked_dur = 0
             if v["n"] >= self.max_fail:
-                v["until"] = self.now() + self.block_secs
+                strikes = int(v.get("strikes", 0))
+                idx = min(strikes, len(self.block_schedule) - 1)
+                blocked_dur = self.block_schedule[idx]
+                v["until"] = t + blocked_dur
+                v["strikes"] = strikes + 1
             self._save()
             left = max(0, self.max_fail - v["n"])
-            return left, (self.block_secs if v["n"] >= self.max_fail else 0)
+            return left, blocked_dur
 
     def record_ok(self, ip):
         with self._lock:
+            self._sync_if_changed()
             if ip in self._state and self._state[ip].get("until", 0) <= self.now():
                 self._state.pop(ip, None)
                 self._save()
 
     def unblock(self, ip):
         with self._lock:
+            self._sync_if_changed()
+            existed = ip in self._state
             self._state.pop(ip, None)
             self._save()
+            return existed
+
+    def unblock_all(self):
+        """Clear all blocked IPs and strike counters; returns list of previously blocked IPs."""
+        with self._lock:
+            self._sync_if_changed()
+            t = self.now()
+            blocked = [ip for ip, v in self._state.items() if v.get("until", 0) > t]
+            self._state.clear()
+            self._save()
+            return blocked
 
     def blocked_list(self):
         with self._lock:
+            self._sync_if_changed()
             t = self.now()
             return {ip: int(v["until"] - t) for ip, v in self._state.items() if v.get("until", 0) > t}
+
+    def status_list(self):
+        """Detailed blocked status: {ip: {"left": secs, "strikes": n}}."""
+        with self._lock:
+            self._sync_if_changed()
+            t = self.now()
+            return {
+                ip: {"left": int(v["until"] - t), "strikes": int(v.get("strikes", 1))}
+                for ip, v in self._state.items()
+                if v.get("until", 0) > t
+            }
 
     # ── password / session cookie ──
     def check_password(self, candidate):

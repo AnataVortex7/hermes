@@ -54,6 +54,10 @@ try:                                      # Telegram /log command (logs zip), se
     import log_command
 except Exception:  # noqa: BLE001 - the proxy must start even if this optional file is missing
     log_command = None
+try:                                      # Telegram /unlock command (clear webguard IP blocks), see unlock_command.py
+    import unlock_command
+except Exception:  # noqa: BLE001
+    unlock_command = None
 
 
 def _env_int(name, default):
@@ -1867,6 +1871,11 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
                 log("/waallow command")
                 self._reply_waallow_command(payload, client_wants_stream)
                 return
+            # "/unlock ..." typed in Telegram: removes webguard IP blocks live, the real LLM is never called.
+            if payload is not None and is_chat and not persona_req and unlock_command is not None and unlock_command.is_command(payload):
+                log("/unlock command")
+                self._reply_unlock_command(payload, client_wants_stream)
+                return
             if payload is not None and is_chat:
                 try:
                     reset_task_on_fresh_session(payload)
@@ -1932,6 +1941,22 @@ class GuardProxyHandler(BaseHTTPRequestHandler):
             log(f"/waallow failed: {exc!r}")
             text = f"❌ /waallow फेल: {exc!r}"[:300]
         comp = {"id": "chatcmpl-waallowcmd", "object": "chat.completion", "model": str(payload.get("model") or ""),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
+        self._sse_open = False
+        self._client_gone = False
+        if as_stream:
+            self._send_sse(comp)
+        else:
+            self._send_json(200, comp)
+
+    def _reply_unlock_command(self, payload, as_stream):
+        try:
+            text = unlock_command.run_command(unlock_command.last_user_text(payload) or "")
+        except Exception as exc:  # noqa: BLE001
+            log(f"/unlock failed: {exc!r}")
+            text = f"❌ /unlock फेल: {exc!r}"[:300]
+        comp = {"id": "chatcmpl-unlockcmd", "object": "chat.completion", "model": str(payload.get("model") or ""),
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
         self._sse_open = False

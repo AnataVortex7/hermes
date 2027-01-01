@@ -108,6 +108,7 @@ COPY --from=tailscale /usr/local/bin/tailscale /usr/local/bin/tailscale
 WORKDIR /app
 
 COPY keep_alive.py /app/keep_alive.py
+COPY config_panel.py /app/config_panel.py
 COPY fsd.py /app/fsd.py
 COPY termd.py /app/termd.py
 COPY persist.py /app/persist.py
@@ -127,6 +128,7 @@ COPY notify.py /app/notify.py
 COPY picoclaw_build_info.py /app/picoclaw_build_info.py
 RUN pip install --no-cache-dir "qrcode[pil]"
 COPY log_command.py /app/log_command.py
+COPY unlock_command.py /app/unlock_command.py
 COPY wa_qr.py /app/wa_qr.py
 COPY wa_allow.py /app/wa_allow.py
 COPY wa_version.py /app/wa_version.py

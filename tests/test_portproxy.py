@@ -125,8 +125,8 @@ class ProxyTests(unittest.TestCase):
 
     def test_three_wrong_passwords_block_the_ip_for_three_hours_and_even_the_right_one_is_refused(self):
         ip = "203.0.113.50"
-        st, _, body = self.login("wrong1", ip=ip); self.assertEqual(st, 200); self.assertIn(b"2 attempt", body)
-        st, _, body = self.login("wrong2", ip=ip); self.assertEqual(st, 200); self.assertIn(b"1 attempt", body)
+        st, _, body = self.login("wrong1", ip=ip); self.assertEqual(st, 200); self.assertNotIn(b"attempt", body)
+        st, _, body = self.login("wrong2", ip=ip); self.assertEqual(st, 200); self.assertNotIn(b"attempt", body)
         st, h, body = self.login("wrong3", ip=ip)
         self.assertEqual(st, 429); self.assertIn(b"3 h", body); self.assertEqual(int(h["retry-after"]), 3 * 3600)
         st, _, _ = self.login("Correct-Horse-1", ip=ip)           # the correct password does not help during the block
