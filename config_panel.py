@@ -683,7 +683,7 @@ def _stream_upload(handler, q):
 
 def is_config_path(path):
     route = path.split("?", 1)[0]
-    return route == "/config" or route.startswith("/config/")
+    return route == "/config/files" or route.startswith("/config/files/")
 
 
 def handle(handler, method):
@@ -692,7 +692,7 @@ def handle(handler, method):
     route = u.path
     q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
     try:
-        if method in ("GET", "HEAD") and route in ("/config", "/config/"):
+        if method in ("GET", "HEAD") and route in ("/config/files", "/config/files/"):
             body = CONFIG_HTML.encode("utf-8")
             handler.send_response(200)
             handler.send_header("Content-Type", "text/html; charset=utf-8")
@@ -703,10 +703,10 @@ def handle(handler, method):
                 handler.wfile.write(body)
             return
 
-        if not route.startswith("/config/api/"):
+        if not route.startswith("/config/files/api/"):
             raise CfgErr(404, "Not found")
 
-        ep = route[len("/config/api/"):]
+        ep = route[len("/config/files/api/"):]
         if method == "GET":
             if ep == "info":
                 return _send_json(handler, api_info())
@@ -761,7 +761,7 @@ CONFIG_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Hermes /config — File Manager</title>
+<title>Hermes /config/files — File Manager</title>
 <style>
 :root {
   --bg: #0b1120;
@@ -907,7 +907,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
 <body>
 <div class="app">
   <div class="topbar">
-    <div class="brand">&#9889; Hermes /config</div>
+    <div class="brand">&#9889; Hermes /config/files</div>
     <span class="root-pill" id="root-pill">/root</span>
     <span class="disk-pill" id="disk-pill">Disk: ...</span>
     <div class="search-wrap">
@@ -923,7 +923,8 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
       <button id="btn-upload">&#8679; Upload</button>
       <button id="btn-refresh" title="Refresh">&#8635;</button>
       <div class="nav-links">
-        <a href="/memory">&larr; Stats</a>
+        <a href="/config">&larr; Config</a>
+        <a href="/memory">Stats</a>
         <a href="/_logout">Log out</a>
       </div>
     </div>
@@ -1056,7 +1057,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
   async function apiJson(url, opts) {
     const res = await fetch(url, Object.assign({ cache: 'no-store', credentials: 'same-origin' }, opts || {}));
     if (res.status === 401) {
-      location.href = '/_login?next=/config';
+      location.href = '/_login?next=/config/files';
       throw new Error('Login required');
     }
     const data = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
@@ -1068,7 +1069,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
 
   async function loadInfo() {
     try {
-      const info = await apiJson('/config/api/info');
+      const info = await apiJson('/config/files/api/info');
       state.root = info.root || '/root';
       $('root-pill').textContent = state.root;
       $('search-input').placeholder = `Search all files & hidden items in ${state.root}... (Enter)`;
@@ -1140,7 +1141,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     const kids = wrap.querySelector('.tree-children');
     const chev = wrap.querySelector('.tree-chev');
     try {
-      const data = await apiJson(`/config/api/tree?path=${encodeURIComponent(path)}&show_hidden=${state.showHidden ? '1' : '0'}`);
+      const data = await apiJson(`/config/files/api/tree?path=${encodeURIComponent(path)}&show_hidden=${state.showHidden ? '1' : '0'}`);
       kids.innerHTML = '';
       if (!data.dirs.length) {
         chev.textContent = '•';
@@ -1207,7 +1208,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     renderBreadcrumbs();
     highlightTree();
     try {
-      const data = await apiJson(`/config/api/list?path=${encodeURIComponent(state.cwd)}&show_hidden=${state.showHidden ? '1' : '0'}`);
+      const data = await apiJson(`/config/files/api/list?path=${encodeURIComponent(state.cwd)}&show_hidden=${state.showHidden ? '1' : '0'}`);
       state.items = data.items || [];
       renderFileList(data.parent);
     } catch (e) {
@@ -1225,7 +1226,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     renderBreadcrumbs();
     $('list-summary').textContent = 'Searching...';
     try {
-      const data = await apiJson(`/config/api/search?path=${encodeURIComponent(state.cwd)}&q=${encodeURIComponent(q)}&show_hidden=${state.showHidden ? '1' : '0'}`);
+      const data = await apiJson(`/config/files/api/search?path=${encodeURIComponent(state.cwd)}&q=${encodeURIComponent(q)}&show_hidden=${state.showHidden ? '1' : '0'}`);
       state.items = data.items || [];
       renderFileList(null);
     } catch (e) {
@@ -1379,7 +1380,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     body.innerHTML = '<div class="viewer-placeholder">Loading...</div>';
 
     const cat = forceText ? 'code' : item.category;
-    const rawUrl = `/config/api/raw?path=${encodeURIComponent(item.path)}&t=${Date.now()}`;
+    const rawUrl = `/config/files/api/raw?path=${encodeURIComponent(item.path)}&t=${Date.now()}`;
 
     const addCommonBtns = () => {
       const bRep = document.createElement('button');
@@ -1444,7 +1445,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
 
     // Read via /config/api/read (text/code or binary hex inspection)
     try {
-      const data = await apiJson(`/config/api/read?path=${encodeURIComponent(item.path)}&force=${forceText ? '1' : '0'}`);
+      const data = await apiJson(`/config/files/api/read?path=${encodeURIComponent(item.path)}&force=${forceText ? '1' : '0'}`);
       if (data.is_binary) {
         const bForce = document.createElement('button');
         bForce.textContent = 'Edit as Text';
@@ -1561,7 +1562,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     state.saving = true;
     setSaveStatus('saving', 'Saving...');
     try {
-      const res = await apiJson('/config/api/save', {
+      const res = await apiJson('/config/files/api/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: state.selected.path, content: ta.value, create: true }),
@@ -1598,7 +1599,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
       const dest = targetExactPath || (state.cwd ? `${state.cwd}/${f.name}` : f.name);
       toast(`Uploading ${f.name}...`);
       try {
-        const res = await fetch(`/config/api/upload?path=${encodeURIComponent(dest)}&overwrite=1`, {
+        const res = await fetch(`/config/files/api/upload?path=${encodeURIComponent(dest)}&overwrite=1`, {
           method: 'PUT',
           credentials: 'same-origin',
           body: f,
@@ -1626,7 +1627,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
 
   function downloadFile(path) {
     const a = document.createElement('a');
-    a.href = `/config/api/raw?path=${encodeURIComponent(path)}&dl=1`;
+    a.href = `/config/files/api/raw?path=${encodeURIComponent(path)}&dl=1`;
     a.download = path.split('/').pop() || 'file';
     document.body.appendChild(a);
     a.click();
@@ -1675,7 +1676,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
       onConfirm: async (name, content) => {
         const p = state.cwd ? `${state.cwd}/${name}` : name;
         try {
-          await apiJson('/config/api/create', {
+          await apiJson('/config/files/api/create', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: p, content }),
@@ -1700,7 +1701,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
       onConfirm: async name => {
         const p = state.cwd ? `${state.cwd}/${name}` : name;
         try {
-          await apiJson('/config/api/mkdir', {
+          await apiJson('/config/files/api/mkdir', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: p }),
@@ -1724,7 +1725,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
       onConfirm: async newName => {
         if (newName === item.name) return;
         try {
-          const res = await apiJson('/config/api/rename', {
+          const res = await apiJson('/config/files/api/rename', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: item.path, new_name: newName }),
@@ -1748,7 +1749,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     const what = item.is_dir ? `folder "${item.name}" and ALL its contents` : `file "${item.name}"`;
     if (!confirm(`Delete ${what}? This cannot be undone.`)) return;
     try {
-      await apiJson('/config/api/delete', {
+      await apiJson('/config/files/api/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: item.path }),

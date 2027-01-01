@@ -102,7 +102,7 @@ class EscalationAndUnlockTests(unittest.TestCase):
                     c.close()
 
             # GET /_login shows minimum 8-digit placeholder and NO maxlength/minlength
-            st, _, body = req("GET", "/_login?next=/config")
+            st, _, body = req("GET", "/_login?next=/config/files")
             self.assertEqual(st, 200)
             html_s = body.decode("utf-8")
             self.assertIn('placeholder="Enter your minimum 8-digit password"', html_s)
@@ -113,7 +113,7 @@ class EscalationAndUnlockTests(unittest.TestCase):
             for bad in ("1111", "2222222222222"):
                 st, _, b = req(
                     "POST", "/_login",
-                    urllib.parse.urlencode({"password": bad, "next": "/config"}),
+                    urllib.parse.urlencode({"password": bad, "next": "/config/files"}),
                     {"Content-Type": "application/x-www-form-urlencoded"},
                 )
                 self.assertEqual(st, 200)
@@ -125,7 +125,7 @@ class EscalationAndUnlockTests(unittest.TestCase):
             # 3rd wrong attempt -> silent instant 30 min block (429)
             st, hdrs, b = req(
                 "POST", "/_login",
-                urllib.parse.urlencode({"password": "3333", "next": "/config"}),
+                urllib.parse.urlencode({"password": "3333", "next": "/config/files"}),
                 {"Content-Type": "application/x-www-form-urlencoded"},
             )
             self.assertEqual(st, 429)
@@ -135,7 +135,7 @@ class EscalationAndUnlockTests(unittest.TestCase):
             # Right password is refused while blocked
             st, _, _ = req(
                 "POST", "/_login",
-                urllib.parse.urlencode({"password": long_pw, "next": "/config"}),
+                urllib.parse.urlencode({"password": long_pw, "next": "/config/files"}),
                 {"Content-Type": "application/x-www-form-urlencoded"},
             )
             self.assertEqual(st, 429)
@@ -148,11 +148,11 @@ class EscalationAndUnlockTests(unittest.TestCase):
             # Very next login with the 25-digit password succeeds immediately!
             st, hdrs, _ = req(
                 "POST", "/_login",
-                urllib.parse.urlencode({"password": long_pw, "next": "/config"}),
+                urllib.parse.urlencode({"password": long_pw, "next": "/config/files"}),
                 {"Content-Type": "application/x-www-form-urlencoded"},
             )
             self.assertEqual(st, 303)
-            self.assertEqual(hdrs["location"], "/config")
+            self.assertEqual(hdrs["location"], "/config/files")
         finally:
             srv.shutdown()
             srv.server_close()

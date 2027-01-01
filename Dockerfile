@@ -54,7 +54,7 @@ ARG PICOCLAW_REPO=AnataVortex7/picoclaw
 ARG PICOCLAW_REF=hermes
 
 # Install tools + libatomic1 (Node.js साठी)
-RUN apt-get update && apt-get install -y curl git sudo bash unzip libatomic1 ca-certificates && \
+RUN apt-get update && apt-get install -y procps curl git sudo bash unzip libatomic1 ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
 # PicoClaw (single static Go binary, very low RAM) - PINNED version, so every rebuild/restart/redeploy gets
@@ -93,7 +93,7 @@ RUN mkdir -p /etc/picoclaw-build; \
 # Playwright + Chromium, baked into the image (so it survives restarts).
 # --with-deps pulls the system libs Chromium needs.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/pw
-RUN pip install --no-cache-dir requests beautifulsoup4 playwright && \
+RUN pip install --no-cache-dir pymongo dnspython requests beautifulsoup4 playwright && \
     playwright install --with-deps chromium && \
     rm -rf /var/lib/apt/lists/* /root/.cache/pip
 
@@ -120,7 +120,9 @@ COPY restore_progress.py /app/restore_progress.py
 COPY backup_status.py /app/backup_status.py
 COPY ram_guard.py /app/ram_guard.py
 COPY start.sh /app/start.sh
-COPY hub_agent.py /app/hub_agent.py
+# hub_agent.py is optional (the wildcard does not fail when it is absent)
+COPY run.sh config_ui.py config_schema.json hub_agent.py* /app/
+RUN chmod +x /app/run.sh
 ENV PROJECT_NAME="hermes-main"
 COPY setup_picoclaw.py /app/setup_picoclaw.py
 COPY llm_proxy.py /app/llm_proxy.py
@@ -149,5 +151,5 @@ ENV NODE_OPTIONS="--max-old-space-size=256"
 ENV MALLOC_ARENA_MAX=2
 
 EXPOSE 10000
-CMD ["python3", "/app/hub_agent.py", "--exec", "/app/start.sh"]
+CMD ["bash", "-c", "if [ -f /app/hub_agent.py ]; then exec python3 /app/hub_agent.py --exec /app/run.sh; else exec /app/run.sh; fi"]
 # CMD ["/app/start.sh"]

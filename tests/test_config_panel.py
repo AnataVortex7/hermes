@@ -91,29 +91,29 @@ class ConfigPanelTests(unittest.TestCase):
         st, hdrs, _ = self.req(
             "POST",
             "/_login",
-            urllib.parse.urlencode({"password": "s3cr3t", "next": "/config"}),
+            urllib.parse.urlencode({"password": "s3cr3t", "next": "/config/files"}),
             {"Content-Type": "application/x-www-form-urlencoded"},
         )
         self.assertEqual(st, 303)
-        self.assertEqual(hdrs["location"], "/config")
+        self.assertEqual(hdrs["location"], "/config/files")
         return hdrs["set-cookie"].split(";", 1)[0]
 
     def test_auth_required_and_html_served(self):
-        st, hdrs, _ = self.req("GET", "/config", headers={"Accept": "text/html"})
+        st, hdrs, _ = self.req("GET", "/config/files", headers={"Accept": "text/html"})
         self.assertEqual(st, 302)
-        self.assertIn("/_login?next=/config", hdrs["location"])
+        self.assertIn("/_login?next=/config/files", hdrs["location"])
 
-        st, _, _ = self.req("GET", "/config/api/list")
+        st, _, _ = self.req("GET", "/config/files/api/list")
         self.assertEqual(st, 401)
 
         cookie = self.login_cookie()
-        st, hdrs, body = self.req("GET", "/config", headers={"Cookie": cookie})
+        st, hdrs, body = self.req("GET", "/config/files", headers={"Cookie": cookie})
         self.assertEqual(st, 200)
-        self.assertIn(b"Hermes /config", body)
+        self.assertIn(b"Hermes /config/files", body)
 
     def test_list_shows_hidden_files_and_folders(self):
         cookie = self.login_cookie()
-        st, _, body = self.req("GET", "/config/api/list", headers={"Cookie": cookie})
+        st, _, body = self.req("GET", "/config/files/api/list", headers={"Cookie": cookie})
         self.assertEqual(st, 200)
         data = json.loads(body)
         names = [x["name"] for x in data["items"]]
@@ -122,26 +122,26 @@ class ConfigPanelTests(unittest.TestCase):
         self.assertIn(".picoclaw", names)
         self.assertIn("scripts", names)
 
-        st, _, body = self.req("GET", "/config/api/list?show_hidden=0", headers={"Cookie": cookie})
+        st, _, body = self.req("GET", "/config/files/api/list?show_hidden=0", headers={"Cookie": cookie})
         names_no_hidden = [x["name"] for x in json.loads(body)["items"]]
         self.assertNotIn(".env", names_no_hidden)
         self.assertIn("scripts", names_no_hidden)
 
     def test_tree_and_search_hidden_nested(self):
         cookie = self.login_cookie()
-        st, _, body = self.req("GET", "/config/api/tree", headers={"Cookie": cookie})
+        st, _, body = self.req("GET", "/config/files/api/tree", headers={"Cookie": cookie})
         self.assertEqual(st, 200)
         dirs = [d["name"] for d in json.loads(body)["dirs"]]
         self.assertIn(".picoclaw", dirs)
 
-        st, _, body = self.req("GET", "/config/api/search?q=config.json", headers={"Cookie": cookie})
+        st, _, body = self.req("GET", "/config/files/api/search?q=config.json", headers={"Cookie": cookie})
         self.assertEqual(st, 200)
         paths = [x["path"] for x in json.loads(body)["items"]]
         self.assertIn(".picoclaw/config.json", paths)
 
     def test_read_edit_realtime_save_preserves_perms(self):
         cookie = self.login_cookie()
-        st, _, body = self.req("GET", "/config/api/read?path=scripts/run.sh", headers={"Cookie": cookie})
+        st, _, body = self.req("GET", "/config/files/api/read?path=scripts/run.sh", headers={"Cookie": cookie})
         self.assertEqual(st, 200)
         d = json.loads(body)
         self.assertFalse(d["is_binary"])
@@ -149,7 +149,7 @@ class ConfigPanelTests(unittest.TestCase):
 
         st, _, body = self.req(
             "POST",
-            "/config/api/save",
+            "/config/files/api/save",
             json.dumps({"path": "scripts/run.sh", "content": "#!/bin/bash\necho updated\n"}),
             {"Cookie": cookie, "Content-Type": "application/json"},
         )
@@ -165,7 +165,7 @@ class ConfigPanelTests(unittest.TestCase):
         payload = b"\x89PNG\r\n\x1a\nFAKEPNGDATA123456"
         st, _, body = self.req(
             "PUT",
-            "/config/api/upload?path=media/logo.png&overwrite=1",
+            "/config/files/api/upload?path=media/logo.png&overwrite=1",
             payload,
             {"Cookie": cookie, "Content-Length": str(len(payload))},
         )
@@ -176,7 +176,7 @@ class ConfigPanelTests(unittest.TestCase):
         payload2 = b"\x89PNG\r\n\x1a\nREPLACEDPNGDATA999"
         st, _, body = self.req(
             "PUT",
-            "/config/api/upload?path=media/logo.png&overwrite=1",
+            "/config/files/api/upload?path=media/logo.png&overwrite=1",
             payload2,
             {"Cookie": cookie, "Content-Length": str(len(payload2))},
         )
@@ -186,7 +186,7 @@ class ConfigPanelTests(unittest.TestCase):
         # Range streaming for video
         st, hdrs, chunk = self.req(
             "GET",
-            "/config/api/raw?path=media/clip.mp4",
+            "/config/files/api/raw?path=media/clip.mp4",
             headers={"Cookie": cookie, "Range": "bytes=0-15"},
         )
         self.assertEqual(st, 206)
@@ -197,7 +197,7 @@ class ConfigPanelTests(unittest.TestCase):
         cookie = self.login_cookie()
         st, _, _ = self.req(
             "POST",
-            "/config/api/mkdir",
+            "/config/files/api/mkdir",
             json.dumps({"path": ".new_hidden_dir"}),
             {"Cookie": cookie, "Content-Type": "application/json"},
         )
@@ -206,7 +206,7 @@ class ConfigPanelTests(unittest.TestCase):
 
         st, _, _ = self.req(
             "POST",
-            "/config/api/create",
+            "/config/files/api/create",
             json.dumps({"path": ".new_hidden_dir/.secret", "content": "TOKEN=abc"}),
             {"Cookie": cookie, "Content-Type": "application/json"},
         )
@@ -214,7 +214,7 @@ class ConfigPanelTests(unittest.TestCase):
 
         st, _, _ = self.req(
             "POST",
-            "/config/api/rename",
+            "/config/files/api/rename",
             json.dumps({"path": ".new_hidden_dir/.secret", "new_name": ".secret_v2"}),
             {"Cookie": cookie, "Content-Type": "application/json"},
         )
@@ -223,7 +223,7 @@ class ConfigPanelTests(unittest.TestCase):
 
         st, _, _ = self.req(
             "POST",
-            "/config/api/delete",
+            "/config/files/api/delete",
             json.dumps({"path": ".new_hidden_dir"}),
             {"Cookie": cookie, "Content-Type": "application/json"},
         )
@@ -231,12 +231,12 @@ class ConfigPanelTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.mock_root, ".new_hidden_dir")))
 
         # Path traversal must be rejected with 403
-        st, _, _ = self.req("GET", "/config/api/read?path=../../etc/passwd", headers={"Cookie": cookie})
+        st, _, _ = self.req("GET", "/config/files/api/read?path=../../etc/passwd", headers={"Cookie": cookie})
         self.assertEqual(st, 403)
 
     def test_basic_auth_works_too(self):
         tok = base64.b64encode(b"admin:s3cr3t").decode()
-        st, _, body = self.req("GET", "/config/api/info", headers={"Authorization": f"Basic {tok}"})
+        st, _, body = self.req("GET", "/config/files/api/info", headers={"Authorization": f"Basic {tok}"})
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(body)["root"], os.path.realpath(self.mock_root))
 

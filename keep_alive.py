@@ -15,11 +15,26 @@ from sysstats import Stats
 import restore_progress
 import backup_status
 import portproxy
+import config_ui
 import webguard
 import config_panel
 
+def _current_ui_basic_auth():
+    # If tests or callers updated UI_BASIC_AUTH directly, honor that first.
+    if UI_BASIC_AUTH != _INITIAL_UI_BASIC_AUTH:
+        return UI_BASIC_AUTH
+    # Live /config cache (updated immediately on Save in /config without waiting for a restart).
+    try:
+        cached = (config_ui.load_cache().get("values", {}).get("UI_BASIC_AUTH") or "").strip()
+        if cached:
+            return cached
+    except Exception:
+        pass
+    return (os.environ.get("UI_BASIC_AUTH", "") or UI_BASIC_AUTH).strip()
+
+
 # One password + one brute-force limiter for the whole public port (see webguard.py).
-GUARD = webguard.Guard(auth_fn=lambda: UI_BASIC_AUTH)     # UI_BASIC_AUTH is defined below; read at call time
+GUARD = webguard.Guard(auth_fn=_current_ui_basic_auth)
 PUBLIC_PORT = int(os.environ.get("PORT", 10000))
 
 # ── Accurate container stats (cgroup based, see sysstats.py) ──
@@ -61,6 +76,7 @@ PICOCLAW_UI_PORT = int(os.environ.get("PICOCLAW_UI_PORT", "18800"))
 PICOCLAW_HEALTH_PORT = int(os.environ.get("PICOCLAW_HEALTH_PORT", "18790"))
 LLM_PROXY_PORT = int(os.environ.get("LOCAL_LLM_PROXY_PORT", "18799"))
 UI_BASIC_AUTH = os.environ.get("UI_BASIC_AUTH", "").strip()
+_INITIAL_UI_BASIC_AUTH = UI_BASIC_AUTH
 
 HOP_BY_HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -317,7 +333,7 @@ footer { text-align: center; margin-top: 24px; color: #64748b; font-size: 12px; 
       <thead><tr><th>PID</th><th>Command</th><th>CPU % of limit</th><th>RAM (MB)</th></tr></thead>
       <tbody id="cpu-table"><tr><td colspan="4" style="text-align:center;color:#64748b;">Loading...</td></tr></tbody>
     </table>
-    <a class="dash-link" href="/picoclaw" target="_blank">Open PicoClaw →</a> &nbsp;·&nbsp; <a class="dash-link" href="/config">File Manager (/config) →</a>
+    <a class="dash-link" href="/picoclaw" target="_blank">Open PicoClaw →</a> &nbsp;·&nbsp; <a class="dash-link" href="/config">Config</a> &nbsp;·&nbsp; <a class="dash-link" href="/config/files">File Manager (/root) →</a>
   </div>
   <footer id="foot">Auto-refreshing every 2 seconds</footer>
 </div>
@@ -780,8 +796,8 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    # ── /config : full /root file manager & real-time editor ──
-    def _config_route(self, method):
+    # ── /config/files : full /root file manager & real-time editor ──
+    def _config_files_route(self, method):
         if not self._need_login():
             return
         self.command = method
@@ -790,7 +806,11 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
     # ── routes ──
     def do_GET(self):
         route = self.path.split("?", 1)[0]
-        if portproxy.parse_path(self.path):
+        if route == "/config":
+            config_ui.handle(self, "GET")
+        elif config_panel.is_config_path(self.path):
+            self._config_files_route("GET")
+        elif portproxy.parse_path(self.path):
             self._port_route("GET")
         elif route == "/_login":
             self._login("GET")
@@ -799,8 +819,6 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
                                                 "Set-Cookie": f"{webguard.COOKIE}=; Path=/; Max-Age=0; HttpOnly"})
         elif route == "/api/ports":
             self._api_ports()
-        elif config_panel.is_config_path(self.path):
-            self._config_route("GET")
         elif _is_picoclaw_path(self.path):
             self._picoclaw("GET")
         elif route == '/memory':
@@ -822,7 +840,7 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
         if portproxy.parse_path(self.path):
             self._port_route(method)
         elif config_panel.is_config_path(self.path):
-            self._config_route(method)
+            self._config_files_route(method)
         elif _is_picoclaw_path(self.path):
             self._picoclaw(method)
         else:
@@ -831,6 +849,9 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        if self.path.split("?", 1)[0] == "/config":
+            config_ui.handle(self, "POST")
+            return
         if self.path.split("?", 1)[0] == "/_login":
             self._login("POST")
             return
@@ -856,7 +877,7 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
         if portproxy.parse_path(self.path):
             self._port_route("HEAD")
         elif config_panel.is_config_path(self.path):
-            self._config_route("HEAD")
+            self._config_files_route("HEAD")
         elif _is_picoclaw_path(self.path):
             self._picoclaw("HEAD")
         else:
@@ -874,5 +895,5 @@ if __name__ == "__main__":
     # Threaded: a slow request (UI proxy, many pollers) must never block the platform's health check on "/".
     http.server.ThreadingHTTPServer.daemon_threads = True
     httpd = http.server.ThreadingHTTPServer(('0.0.0.0', port), PingHandler)
-    print(f"Ping server running on port {port} with /memory stats page, /config file manager and /picoclaw route...")
+    print(f"Ping server running on port {port} with /memory stats page and /picoclaw route...")
     httpd.serve_forever()

@@ -1,0 +1,13 @@
+{"version": 1, "fields": [
+ {"key": "TGBAK_URL", "required": true},
+ {"key": "TGBAK_TOKEN", "required": true, "secret": true},
+ {"key": "TELEGRAM_BOT_TOKEN", "required": true, "secret": true},
+ {"key": "TELEGRAM_ALLOW_FROM", "required": true},
+ {"key": "LLM_API_KEY", "required": true, "secret": true},
+ {"key": "LLM_API_BASE"},
+ {"key": "LLM_MODEL"},
+ {"key": "WHATSAPP_ENABLED", "default": "1"},
+ {"key": "WHATSAPP_ALLOW_FROM"},
+ {"key": "UI_BASIC_AUTH", "secret": true},
+ {"key": "TAILSCALE_AUTHKEY", "secret": true}
+]}
