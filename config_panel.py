@@ -27,7 +27,8 @@ except Exception:  # noqa: BLE001
 
 CHUNK = 256 * 1024
 MAX_TEXT_READ = 4 * 1024 * 1024  # 4 MB cap for inline text editor
-MAX_LIST = 10000
+MAX_LIST = 2000
+MAX_TREE_DIRS = 500
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif"}
 VIDEO_EXTS = {".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv", ".avi"}
@@ -270,6 +271,8 @@ def api_tree(rel_path="", show_hidden=True):
     try:
         with os.scandir(full) as it:
             for e in it:
+                if len(dirs) >= MAX_TREE_DIRS:
+                    break
                 name = e.name
                 is_hidden = name.startswith(".")
                 if not show_hidden and is_hidden:
@@ -681,18 +684,27 @@ def _stream_upload(handler, q):
     }
 
 
+def _route_prefix(route):
+    if route == "/config/files" or route.startswith("/config/files/"):
+        return "/config/files"
+    if route == "/files" or route.startswith("/files/"):
+        return "/files"
+    return None
+
+
 def is_config_path(path):
     route = path.split("?", 1)[0]
-    return route == "/config/files" or route.startswith("/config/files/")
+    return _route_prefix(route) is not None
 
 
 def handle(handler, method):
     """Main entrypoint called by keep_alive.PingHandler after authentication passes."""
     u = urlsplit(handler.path)
     route = u.path
+    prefix = _route_prefix(route) or "/config/files"
     q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
     try:
-        if method in ("GET", "HEAD") and route in ("/config/files", "/config/files/"):
+        if method in ("GET", "HEAD") and route in (prefix, prefix + "/"):
             body = CONFIG_HTML.encode("utf-8")
             handler.send_response(200)
             handler.send_header("Content-Type", "text/html; charset=utf-8")
@@ -703,10 +715,11 @@ def handle(handler, method):
                 handler.wfile.write(body)
             return
 
-        if not route.startswith("/config/files/api/"):
+        api_prefix = prefix + "/api/"
+        if not route.startswith(api_prefix):
             raise CfgErr(404, "Not found")
 
-        ep = route[len("/config/files/api/"):]
+        ep = route[len(api_prefix):]
         if method == "GET":
             if ep == "info":
                 return _send_json(handler, api_info())
@@ -995,6 +1008,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
 <script>
 (function() {
   const $ = id => document.getElementById(id);
+  const BASE = location.pathname.startsWith('/files') ? '/files' : '/config/files';
 
   const state = {
     root: '/root',
@@ -1057,7 +1071,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
   async function apiJson(url, opts) {
     const res = await fetch(url, Object.assign({ cache: 'no-store', credentials: 'same-origin' }, opts || {}));
     if (res.status === 401) {
-      location.href = '/_login?next=/config/files';
+      location.href = '/_login?next=' + encodeURIComponent(BASE);
       throw new Error('Login required');
     }
     const data = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
@@ -1069,7 +1083,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
 
   async function loadInfo() {
     try {
-      const info = await apiJson('/config/files/api/info');
+      const info = await apiJson(BASE + '/api/info');
       state.root = info.root || '/root';
       $('root-pill').textContent = state.root;
       $('search-input').placeholder = `Search all files & hidden items in ${state.root}... (Enter)`;
@@ -1141,7 +1155,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     const kids = wrap.querySelector('.tree-children');
     const chev = wrap.querySelector('.tree-chev');
     try {
-      const data = await apiJson(`/config/files/api/tree?path=${encodeURIComponent(path)}&show_hidden=${state.showHidden ? '1' : '0'}`);
+      const data = await apiJson(`${BASE}/api/tree?path=${encodeURIComponent(path)}&show_hidden=${state.showHidden ? '1' : '0'}`);
       kids.innerHTML = '';
       if (!data.dirs.length) {
         chev.textContent = '•';
@@ -1208,7 +1222,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     renderBreadcrumbs();
     highlightTree();
     try {
-      const data = await apiJson(`/config/files/api/list?path=${encodeURIComponent(state.cwd)}&show_hidden=${state.showHidden ? '1' : '0'}`);
+      const data = await apiJson(`${BASE}/api/list?path=${encodeURIComponent(state.cwd)}&show_hidden=${state.showHidden ? '1' : '0'}`);
       state.items = data.items || [];
       renderFileList(data.parent);
     } catch (e) {
@@ -1226,7 +1240,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     renderBreadcrumbs();
     $('list-summary').textContent = 'Searching...';
     try {
-      const data = await apiJson(`/config/files/api/search?path=${encodeURIComponent(state.cwd)}&q=${encodeURIComponent(q)}&show_hidden=${state.showHidden ? '1' : '0'}`);
+      const data = await apiJson(`${BASE}/api/search?path=${encodeURIComponent(state.cwd)}&q=${encodeURIComponent(q)}&show_hidden=${state.showHidden ? '1' : '0'}`);
       state.items = data.items || [];
       renderFileList(null);
     } catch (e) {
@@ -1380,7 +1394,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     body.innerHTML = '<div class="viewer-placeholder">Loading...</div>';
 
     const cat = forceText ? 'code' : item.category;
-    const rawUrl = `/config/files/api/raw?path=${encodeURIComponent(item.path)}&t=${Date.now()}`;
+    const rawUrl = `${BASE}/api/raw?path=${encodeURIComponent(item.path)}&t=${Date.now()}`;
 
     const addCommonBtns = () => {
       const bRep = document.createElement('button');
@@ -1445,7 +1459,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
 
     // Read via /config/api/read (text/code or binary hex inspection)
     try {
-      const data = await apiJson(`/config/files/api/read?path=${encodeURIComponent(item.path)}&force=${forceText ? '1' : '0'}`);
+      const data = await apiJson(`${BASE}/api/read?path=${encodeURIComponent(item.path)}&force=${forceText ? '1' : '0'}`);
       if (data.is_binary) {
         const bForce = document.createElement('button');
         bForce.textContent = 'Edit as Text';
@@ -1562,7 +1576,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     state.saving = true;
     setSaveStatus('saving', 'Saving...');
     try {
-      const res = await apiJson('/config/files/api/save', {
+      const res = await apiJson(BASE + '/api/save', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: state.selected.path, content: ta.value, create: true }),
@@ -1599,7 +1613,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
       const dest = targetExactPath || (state.cwd ? `${state.cwd}/${f.name}` : f.name);
       toast(`Uploading ${f.name}...`);
       try {
-        const res = await fetch(`/config/files/api/upload?path=${encodeURIComponent(dest)}&overwrite=1`, {
+        const res = await fetch(`${BASE}/api/upload?path=${encodeURIComponent(dest)}&overwrite=1`, {
           method: 'PUT',
           credentials: 'same-origin',
           body: f,
@@ -1627,7 +1641,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
 
   function downloadFile(path) {
     const a = document.createElement('a');
-    a.href = `/config/files/api/raw?path=${encodeURIComponent(path)}&dl=1`;
+    a.href = `${BASE}/api/raw?path=${encodeURIComponent(path)}&dl=1`;
     a.download = path.split('/').pop() || 'file';
     document.body.appendChild(a);
     a.click();
@@ -1676,7 +1690,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
       onConfirm: async (name, content) => {
         const p = state.cwd ? `${state.cwd}/${name}` : name;
         try {
-          await apiJson('/config/files/api/create', {
+          await apiJson(BASE + '/api/create', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: p, content }),
@@ -1701,7 +1715,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
       onConfirm: async name => {
         const p = state.cwd ? `${state.cwd}/${name}` : name;
         try {
-          await apiJson('/config/files/api/mkdir', {
+          await apiJson(BASE + '/api/mkdir', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: p }),
@@ -1725,7 +1739,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
       onConfirm: async newName => {
         if (newName === item.name) return;
         try {
-          const res = await apiJson('/config/files/api/rename', {
+          const res = await apiJson(BASE + '/api/rename', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: item.path, new_name: newName }),
@@ -1749,7 +1763,7 @@ button.icon-btn:hover { background: var(--panel-2); border-color: var(--border);
     const what = item.is_dir ? `folder "${item.name}" and ALL its contents` : `file "${item.name}"`;
     if (!confirm(`Delete ${what}? This cannot be undone.`)) return;
     try {
-      await apiJson('/config/files/api/delete', {
+      await apiJson(BASE + '/api/delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: item.path }),

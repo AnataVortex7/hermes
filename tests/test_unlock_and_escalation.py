@@ -192,5 +192,38 @@ class EscalationAndUnlockTests(unittest.TestCase):
             px.server_close()
 
 
+
+
+class DefaultAdminAndRouteTests(unittest.TestCase):
+    def test_password_without_username_defaults_to_admin(self):
+        import base64
+        d = tempfile.mkdtemp()
+        g = webguard.Guard(auth_fn=lambda: "MyPass12345", state_file=os.path.join(d, "g.json"))
+        self.assertTrue(g.enabled)
+        self.assertEqual(g.password, "MyPass12345")
+        self.assertEqual(g.full_auth, "admin:MyPass12345")
+        self.assertTrue(g.check_password("MyPass12345"))
+        ok = "Basic " + base64.b64encode(b"admin:MyPass12345").decode()
+        bad = "Basic " + base64.b64encode(b"root:MyPass12345").decode()
+        self.assertTrue(g.check_basic(ok))
+        self.assertFalse(g.check_basic(bad))
+
+    def test_leading_colon_defaults_to_admin_and_trailing_colon_disabled(self):
+        d = tempfile.mkdtemp()
+        g1 = webguard.Guard(auth_fn=lambda: ":Secret99", state_file=os.path.join(d, "g1.json"))
+        self.assertTrue(g1.enabled)
+        self.assertEqual(g1.full_auth, "admin:Secret99")
+        g2 = webguard.Guard(auth_fn=lambda: "admin:", state_file=os.path.join(d, "g2.json"))
+        self.assertFalse(g2.enabled)
+
+    def test_files_and_config_files_routes_recognized(self):
+        import config_panel
+        self.assertTrue(config_panel.is_config_path("/files"))
+        self.assertTrue(config_panel.is_config_path("/files/api/list?path="))
+        self.assertTrue(config_panel.is_config_path("/config/files"))
+        self.assertTrue(config_panel.is_config_path("/config/files/api/info"))
+        self.assertFalse(config_panel.is_config_path("/config"))
+
+
 if __name__ == "__main__":
     unittest.main()

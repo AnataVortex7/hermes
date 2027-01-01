@@ -8,10 +8,38 @@ BLOCKED = {"MONGO_URI", "PATH", "HOME", "PORT", "LD_PRELOAD", "BASH_ENV"}
 LOCK = threading.Lock()
 
 
+_MONGO_CLIENT = None
+_MONGO_URI_USED = None
+
+
 def db():
+    global _MONGO_CLIENT, _MONGO_URI_USED
     from pymongo import MongoClient
-    client = MongoClient(os.environ["MONGO_URI"], serverSelectionTimeoutMS=15000)
-    return client["hermes_setup"]["config"]
+    uri = os.environ["MONGO_URI"]
+    if _MONGO_CLIENT is None or _MONGO_URI_USED != uri:
+        if _MONGO_CLIENT is not None:
+            try:
+                _MONGO_CLIENT.close()
+            except Exception:
+                pass
+        _MONGO_CLIENT = MongoClient(uri, serverSelectionTimeoutMS=15000, maxPoolSize=2)
+        _MONGO_URI_USED = uri
+    return _MONGO_CLIENT["hermes_setup"]["config"]
+
+
+def is_valid_basic(header_value):
+    """True when header_value matches the cached /config Basic Auth password (admin:<config_pw>)."""
+    got = header_value or ""
+    if not got.lower().startswith("basic "):
+        return False
+    cfg = load_cache()
+    if not cfg.get("hash") or not cfg.get("salt"):
+        return False
+    try:
+        user, _, password = base64.b64decode(got[6:]).decode("utf-8").partition(":")
+    except Exception:
+        return False
+    return user == "admin" and hmac.compare_digest(pw_hash(password, cfg["salt"]), cfg["hash"])
 
 
 def schema():
@@ -90,7 +118,7 @@ def page(msg=""):
     return ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             '<title>Hermes config</title><style>:root{color-scheme:light dark}body{font:16px sans-serif;max-width:34rem;'
             'margin:auto;padding:1rem}input,textarea{display:block;width:100%%;box-sizing:border-box;margin:4px 0 12px;'
-            'padding:8px}button{padding:10px 16px;margin-right:8px}</style><div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap"><h2 style="margin:0">Config</h2><a href="/config/files" style="display:inline-block;padding:8px 14px;border-radius:8px;background:#0284c7;color:#fff;text-decoration:none;font-weight:600;font-size:14px">&#128194; Server File Manager (/root) &rarr;</a></div><p><b>%s</b></p>'
+            'padding:8px}button{padding:10px 16px;margin-right:8px}</style><div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap"><h2 style="margin:0">Config</h2><a href="/files" style="display:inline-block;padding:8px 14px;border-radius:8px;background:#0284c7;color:#fff;text-decoration:none;font-weight:600;font-size:14px">&#128194; Server File Manager (/root) &rarr;</a></div><p><b>%s</b></p>'
             '<form method="post" action="/config"><input type="hidden" name="_t" value="%s">%s'
             '<label>Extra (KEY=VALUE, one per line)<textarea name="_extra" rows="6">%s</textarea></label>'
             '<button name="_a" value="test" formtarget="_blank" formnovalidate>Test values</button><button name="_a" value="save">Save</button><button name="_a" value="restart">Save and restart</button></form>'

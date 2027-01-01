@@ -57,8 +57,21 @@ SESSION_SECS = int(float(os.environ.get("GUARD_SESSION_HOURS", "12") or 12) * 36
 
 
 def auth_from_env():
-    """The configured credentials: UI_BASIC_AUTH = "user:password" ('' if not configured)."""
+    """The configured credentials: UI_BASIC_AUTH = "user:password" or "password" ('' if not configured)."""
     return (os.environ.get("UI_BASIC_AUTH", "") or "").strip()
+
+
+def normalize_auth(raw):
+    """Normalize UI_BASIC_AUTH: 'pass' -> 'admin:pass', ':pass' -> 'admin:pass', 'u:p' -> 'u:p', ''/'u:' -> ''."""
+    v = (raw or "").strip()
+    if not v:
+        return ""
+    if ":" not in v:
+        return f"admin:{v}"
+    user, pw = v.split(":", 1)
+    if not pw:
+        return ""
+    return f"{user or 'admin'}:{pw}"
 
 
 def _digest(s):
@@ -87,8 +100,12 @@ class Guard:
 
     # ── configuration ──
     @property
+    def full_auth(self):
+        return normalize_auth(self._auth_fn())
+
+    @property
     def password(self):
-        v = (self._auth_fn() or "").strip()
+        v = self.full_auth
         return v.split(":", 1)[1] if ":" in v else ""
 
     @property
@@ -260,9 +277,9 @@ class Guard:
         return hmac.compare_digest(_digest(candidate), _digest(pw))
 
     def check_basic(self, header_value):
-        """Authorization: Basic ... must equal the full UI_BASIC_AUTH value ("user:password")."""
+        """Authorization: Basic ... must equal the normalized UI_BASIC_AUTH ("user:password", default user 'admin')."""
         import base64
-        full = (self._auth_fn() or "").strip()
+        full = self.full_auth
         if not full or not (header_value or "").lower().startswith("basic "):
             return False
         try:

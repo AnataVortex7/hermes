@@ -277,7 +277,11 @@ def main() -> None:
     except OSError:
         pass
 
-    if not wait_for_port("127.0.0.1", proxy_port):
+    try:
+        proxy_start_timeout = max(5.0, float(os.environ.get("LLM_PROXY_START_TIMEOUT", "25") or 25))
+    except ValueError:
+        proxy_start_timeout = 25.0
+    if not wait_for_port("127.0.0.1", proxy_port, timeout=proxy_start_timeout):
         print("Error: local stream proxy failed to start. Check /tmp/stream_proxy.log", file=sys.stderr)
         sys.exit(1)
 

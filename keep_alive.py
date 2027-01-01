@@ -647,12 +647,16 @@ class PingHandler(http.server.BaseHTTPRequestHandler):
         if hdr and GUARD.check_basic(hdr):                 # API clients may also use Basic
             GUARD.record_ok(ip)
             return True
+        is_browser_nav = self.command in ("GET", "HEAD") and "text/html" in self.headers.get("Accept", "")
         if hdr:
-            _l, blocked = GUARD.record_fail(ip)
-            if blocked:
-                self._blocked_page(blocked)
-                return False
-        if self.command in ("GET", "HEAD") and "text/html" in self.headers.get("Accept", ""):
+            # Browsers automatically send /config's Basic Auth header to /config/* subpaths;
+            # never count that cached /config header as a brute-force failure on HTML navigation.
+            if not (is_browser_nav and config_ui.is_valid_basic(hdr)):
+                _l, blocked = GUARD.record_fail(ip)
+                if blocked:
+                    self._blocked_page(blocked)
+                    return False
+        if is_browser_nav:
             nxt = urllib.parse.quote(self.path, safe="/?=&%")
             self._send(302, "text/plain", b"", {"Location": "/_login?next=" + nxt, "Cache-Control": "no-store"})
         else:
